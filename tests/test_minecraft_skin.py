@@ -1,0 +1,744 @@
+"""Unit tests for backend.minecraft_skin."""
+
+from __future__ import annotations
+
+import base64
+import io
+import json
+import unittest
+import urllib.error
+from unittest.mock import patch
+
+import numpy as np
+from PIL import Image
+
+from backend.minecraft_skin import (
+    MinecraftSkinFetchError,
+    build_minecraft_3mf_project,
+    fetch_minecraft_skin_by_username,
+    get_preset_skins,
+    parse_skin_image,
+    quantize_skin_palette,
+    voxelize_minecraft_character,
+)
+
+
+def _encode_png(rgba: np.ndarray) -> bytes:
+    buf = io.BytesIO()
+    Image.fromarray(rgba.astype(np.uint8), mode="RGBA").save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _make_legacy_64x32_skin() -> bytes:
+    """Create a synthetic 64x32 legacy skin with asymmetric right leg/arm markers."""
+    arr = np.zeros((32, 64, 4), dtype=np.uint8)
+    # Head base (0,0) 8x8x8
+    arr[0:16, 0:32] = [217, 160, 102, 255]
+    # Torso base (16,16) 8x4x12
+    arr[16:32, 16:40] = [0, 168, 175, 255]
+    # Right Leg (0,16) 4x4x12 — distinct markers on Right (-X) and Left (+X) faces
+    arr[16:20, 4:8] = [10, 200, 10, 255]  # Top
+    arr[16:20, 8:12] = [10, 100, 10, 255]  # Bottom
+    arr[20:32, 0:4] = [255, 0, 0, 255]  # Right face (outer red)
+    arr[20:32, 4:8] = [0, 0, 255, 255]  # Front face
+    arr[20:32, 4, :] = [255, 255, 0, 255]  # Front left-edge yellow stripe (col 4)
+    arr[20:32, 8:12] = [0, 255, 255, 255]  # Left face (inner cyan)
+    arr[20:32, 12:16] = [128, 0, 128, 255]  # Back face
+    # Right Arm (40,16) 4x4x12 — distinct markers
+    arr[16:20, 44:48] = [200, 100, 50, 255]  # Top
+    arr[16:20, 48:52] = [150, 75, 25, 255]  # Bottom
+    arr[20:32, 40:44] = [220, 20, 60, 255]  # Right face (crimson)
+    arr[20:32, 44:48] = [30, 144, 255, 255]  # Front face
+    arr[20:32, 48:52] = [50, 205, 50, 255]  # Left face (lime)
+    arr[20:32, 52:56] = [255, 165, 0, 255]  # Back face
+    return _encode_png(arr)
+
+
+def _check_manifold_quick(vertices: list[list[float]], triangles: list[list[int]]) -> tuple[int, int, float]:
+    """Quick local validator returning (boundary_edges, non_manifold_edges, signed_volume)."""
+    directed: dict[tuple[int, int], int] = {}
+    undirected: dict[tuple[int, int], int] = {}
+    vol6 = 0.0
+    for i0, i1, i2 in triangles:
+        for u, v in ((i0, i1), (i1, i2), (i2, i0)):
+            directed[(u, v)] = directed.get((u, v), 0) + 1
+            key = (u, v) if u < v else (v, u)
+            undirected[key] = undirected.get(key, 0) + 1
+        x0, y0, z0 = vertices[i0]
+        x1, y1, z1 = vertices[i1]
+        x2, y2, z2 = vertices[i2]
+        vol6 += (
+            x0 * (y1 * z2 - z1 * y2)
+            + y0 * (z1 * x2 - x1 * z2)
+            + z0 * (x1 * y2 - y1 * x2)
+        )
+    boundary = sum(1 for c in undirected.values() if c == 1)
+    non_manifold = sum(1 for c in undirected.values() if c > 2) + sum(1 for c in directed.values() if c > 1)
+    return boundary, non_manifold, vol6 / 6.0
+
+
+def _voxel_cad_available() -> bool:
+    try:
+        from backend import voxel_cad  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+class TestMinecraftSkinPresets(unittest.TestCase):
+    def test_all_five_presets_valid(self) -> None:
+        presets = get_preset_skins()
+        self.assertEqual(len(presets), 5)
+        ids = {p["id"] for p in presets}
+        self.assertEqual(
+            ids,
+            {
+                "classic_adventurer",
+                "slim_explorer",
+                "royal_knight",
+                "pixel_creeper_hoodie",
+                "cyber_bot",
+            },
+        )
+        for p in presets:
+            for key in ("id", "name", "description", "slim_arms", "suggested_colors", "data_url", "png_base64"):
+                self.assertIn(key, p)
+            self.assertTrue(p["data_url"].startswith("data:image/png;base64,"))
+            raw = base64.b64decode(p["png_base64"])
+            parsed = parse_skin_image(raw)
+            self.assertEqual(parsed["width"], 64)
+            self.assertEqual(parsed["height"], 64)
+            self.assertFalse(parsed["is_legacy"])
+            self.assertEqual(parsed["slim_arms"], p["slim_arms"], f"Mismatch slim_arms on preset {p['id']}")
+            self.assertEqual(parsed["rgba"].shape, (64, 64, 4))
+
+
+class TestParseSkinImage(unittest.TestCase):
+    def test_legacy_64x32_auto_conversion_and_mirroring(self) -> None:
+        raw = _make_legacy_64x32_skin()
+        parsed = parse_skin_image(raw)
+        self.assertTrue(parsed["is_legacy"])
+        self.assertFalse(parsed["slim_arms"])
+        self.assertEqual(parsed["width"], 64)
+        self.assertEqual(parsed["height"], 32)
+        rgba = parsed["rgba"]
+        self.assertEqual(rgba.shape, (64, 64, 4))
+
+        # Left Leg (16,48): Right face (cols 16..19) must come from Right Leg Left face (cyan)
+        np.testing.assert_array_equal(rgba[20 + 32, 16:20, :3], np.full((4, 3), [0, 255, 255], dtype=np.uint8))
+        # Left Leg Left face (cols 24..27) must come from Right Leg Right face (red)
+        np.testing.assert_array_equal(rgba[20 + 32, 24:28, :3], np.full((4, 3), [255, 0, 0], dtype=np.uint8))
+        # Front face stripe mirrored: col 4 (0th col of front) -> col 23 (3rd col of front at 20..23)
+        np.testing.assert_array_equal(rgba[52, 23, :3], np.array([255, 255, 0], dtype=np.uint8))
+
+        # Left Arm (32,48): Right face (32..35) from Right Arm Left face (lime)
+        np.testing.assert_array_equal(rgba[52, 32:36, :3], np.full((4, 3), [50, 205, 50], dtype=np.uint8))
+        # Left Arm Left face (40..43) from Right Arm Right face (crimson)
+        np.testing.assert_array_equal(rgba[52, 40:44, :3], np.full((4, 3), [220, 20, 60], dtype=np.uint8))
+
+        # Unused legacy region (0,32) must remain transparent
+        self.assertEqual(int(np.max(rgba[32:48, 0:64, 3])), 0)
+
+    def test_128x128_nearest_downsampling(self) -> None:
+        presets = get_preset_skins()
+        base_bytes = base64.b64decode(presets[0]["png_base64"])
+        img64 = Image.open(io.BytesIO(base_bytes)).convert("RGBA")
+        img128 = img64.resize((128, 128), Image.NEAREST)
+        buf = io.BytesIO()
+        img128.save(buf, format="PNG")
+        parsed = parse_skin_image(buf.getvalue())
+        self.assertEqual(parsed["width"], 128)
+        self.assertEqual(parsed["height"], 128)
+        self.assertFalse(parsed["is_legacy"])
+        self.assertEqual(parsed["rgba"].shape, (64, 64, 4))
+        np.testing.assert_array_equal(parsed["rgba"], np.array(img64, dtype=np.uint8))
+
+    def test_slim_arms_auto_detection(self) -> None:
+        presets = {p["id"]: p for p in get_preset_skins()}
+        classic = parse_skin_image(base64.b64decode(presets["classic_adventurer"]["png_base64"]))
+        slim = parse_skin_image(base64.b64decode(presets["slim_explorer"]["png_base64"]))
+        self.assertFalse(classic["slim_arms"])
+        self.assertTrue(slim["slim_arms"])
+
+    def test_invalid_inputs_raise_value_error(self) -> None:
+        with self.assertRaises(ValueError):
+            parse_skin_image(b"")
+        with self.assertRaises(ValueError):
+            parse_skin_image(b"not-a-png")
+        tiny = np.zeros((16, 16, 4), dtype=np.uint8)
+        with self.assertRaises(ValueError):
+            parse_skin_image(_encode_png(tiny))
+
+
+class TestQuantizeSkinPalette(unittest.TestCase):
+    def test_quantize_max_colors_and_exact_mode(self) -> None:
+        arr = np.zeros((64, 64, 4), dtype=np.uint8)
+        colors = [
+            (220, 40, 40),
+            (215, 45, 42),
+            (20, 170, 180),
+            (25, 165, 175),
+            (217, 160, 102),
+            (74, 46, 25),
+            (59, 53, 136),
+            (240, 240, 245),
+        ]
+        for idx, c in enumerate(colors):
+            arr[idx * 4 : idx * 4 + 4, 0:8, :3] = c
+            arr[idx * 4 : idx * 4 + 4, 0:8, 3] = 255
+
+        exact = quantize_skin_palette(arr, max_colors=None)
+        self.assertEqual(len(exact["palette"]), 8)
+
+        q4 = quantize_skin_palette(arr, max_colors=4)
+        self.assertEqual(len(q4["palette"]), 4)
+        total_px = sum(p["pixel_count"] for p in q4["palette"])
+        self.assertEqual(total_px, 8 * 4 * 8)
+        # Ensure deterministic repeated runs
+        q4_b = quantize_skin_palette(arr, max_colors=4)
+        np.testing.assert_array_equal(q4["rgba"], q4_b["rgba"])
+        self.assertEqual(q4["palette"], q4_b["palette"])
+
+    def test_custom_merges_case_insensitive_and_chained(self) -> None:
+        arr = np.zeros((64, 64, 4), dtype=np.uint8)
+        arr[0:4, 0:4] = [255, 0, 0, 255]  # #FF0000
+        arr[0:4, 4:8] = [0, 255, 0, 255]  # #00FF00
+        arr[0:4, 8:12] = [0, 0, 255, 255]  # #0000FF
+
+        res = quantize_skin_palette(
+            arr,
+            max_colors=0,
+            custom_merges={"#ff0000": "#00ff00", "#00FF00": "#0000ff"},
+        )
+        self.assertEqual(len(res["palette"]), 1)
+        self.assertEqual(res["palette"][0]["color"], "#0000FF")
+        self.assertEqual(res["palette"][0]["pixel_count"], 48)
+        self.assertIn("(#0000FF)", res["palette"][0]["color_name"])
+
+    def test_7ey7_hue_protected_accents_and_shading_consolidation(self) -> None:
+        arr = np.zeros((64, 64, 4), dtype=np.uint8)
+
+        # 30 orange hoodie shades across head/torso/arms (>1000 px)
+        oranges = []
+        for i in range(30):
+            t = i / 29.0
+            r = 255
+            g = int(round(0x4D + (0x7A - 0x4D) * t))
+            b = int(round(0x00 + (0x14 - 0x00) * t))
+            oranges.append((r, g, b, 255))
+
+        # Fill torso (16,16), arms (40,16) & (32,48), head (0,0) with >1000 orange shaded px
+        orange_coords = []
+        for y in range(16, 32):
+            for x in range(16, 40):
+                orange_coords.append((y, x))
+        for y in range(20, 32):
+            for x in range(40, 56):
+                orange_coords.append((y, x))
+        for y in range(52, 64):
+            for x in range(32, 48):
+                orange_coords.append((y, x))
+        for y in range(0, 16):
+            for x in range(0, 32):
+                orange_coords.append((y, x))
+        for idx, (y, x) in enumerate(orange_coords):
+            arr[y, x] = oranges[idx % len(oranges)]
+
+        # 2 forest greens (~400 px) on legs (0,16) & (16,48)
+        greens = [(0x52, 0x7A, 0x50, 255), (0x5A, 0x84, 0x57, 255)]
+        green_idx = 0
+        for y in range(20, 32):
+            for x in range(0, 16):
+                arr[y, x] = greens[green_idx % 2]
+                green_idx += 1
+        for y in range(52, 64):
+            for x in range(16, 32):
+                arr[y, x] = greens[green_idx % 2]
+                green_idx += 1
+
+        # 5 blacks (~280 px) on torso/head trim
+        blacks = [(v, v, v, 255) for v in (0x00, 0x09, 0x12, 0x1B, 0x25)]
+        b_idx = 0
+        for y in range(16, 20):
+            for x in range(20, 36):
+                arr[y, x] = blacks[b_idx % len(blacks)]
+                b_idx += 1
+        for y in range(8, 16):
+            for x in range(0, 16):
+                arr[y, x] = blacks[b_idx % len(blacks)]
+                b_idx += 1
+        for y in range(8, 14):
+            for x in range(24, 40):
+                arr[y, x] = blacks[b_idx % len(blacks)]
+                b_idx += 1
+
+        # 6 whites (~280 px) on torso lower/back & arm tops
+        whites = [(v, v, v, 255) for v in (0xD8, 0xE0, 0xE8, 0xEF, 0xF7, 0xFF)]
+        w_idx = 0
+        for y in range(24, 32):
+            for x in range(16, 40):
+                arr[y, x] = whites[w_idx % len(whites)]
+                w_idx += 1
+        for y in range(16, 20):
+            for x in range(44, 52):
+                arr[y, x] = whites[w_idx % len(whites)]
+                w_idx += 1
+        for y in range(48, 52):
+            for x in range(36, 44):
+                arr[y, x] = whites[w_idx % len(whites)]
+                w_idx += 1
+
+        # Critical small accents:
+        # 16 px #FF0000 red armband on right arm
+        arr[23, 40:56] = [0xFF, 0x00, 0x00, 255]
+        # 16 px #FFCD00 yellow armband on right arm
+        arr[24, 40:56] = [0xFF, 0xCD, 0x00, 255]
+        # 10 px #B88563 mouth on hat front (40..47, 8..15)
+        arr[12, 41:46] = [0xB8, 0x85, 0x63, 255]
+        arr[13, 41:46] = [0xB8, 0x85, 0x63, 255]
+        # 2 px #211D99 royal blue on legs
+        arr[25, 4:6] = [0x21, 0x1D, 0x99, 255]
+
+        # Unused margin noise pixel (should be ignored by uv_only=True)
+        arr[0, 0] = [0x00, 0xFF, 0xFF, 255]
+        arr[0, 1] = [0xFF, 0x00, 0xFF, 255]
+
+        # Check direct quantization at max_colors=8, color_tolerance=25.0
+        q8 = quantize_skin_palette(arr, max_colors=8, color_tolerance=25.0, uv_only=True, slim_arms=False)
+        pal_hex = {p["color"] for p in q8["palette"]}
+        self.assertEqual(len(q8["palette"]), 8)
+        # Add subtle charcoal drawstring noise near black
+        arr[20, 23] = [0x2B, 0x2B, 0x2B, 255]
+        arr[21, 23] = [0x33, 0x33, 0x33, 255]
+        arr[22, 23] = [0x38, 0x38, 0x38, 255]
+
+        # Check all 30 orange shades merge into 1 orange across tolerances 20..40
+        for tol in (20.0, 25.0, 32.0, 40.0):
+            qt = quantize_skin_palette(arr, max_colors=8, color_tolerance=tol, uv_only=True, slim_arms=False)
+            t_hex = {p["color"] for p in qt["palette"]}
+            for accent in ("#FF0000", "#FFCD00", "#B88563", "#211D99"):
+                self.assertIn(accent, t_hex, f"Accent {accent} lost at tol={tol} in {sorted(t_hex)}")
+            self.assertNotIn("#00FFFF", t_hex)
+            self.assertNotIn("#FF00FF", t_hex)
+            t_oranges = [
+                hx for hx in t_hex
+                if int(hx[1:3], 16) >= 240 and 0x45 <= int(hx[3:5], 16) <= 0x85 and int(hx[5:7], 16) <= 0x20
+            ]
+            self.assertEqual(len(t_oranges), 1, f"Expected 1 orange at tol={tol}, got {t_oranges} in {sorted(t_hex)}")
+
+        # Check via default build_minecraft_3mf_project options (max_colors=12, color_tolerance=32.0)
+        if _voxel_cad_available():
+            proj = build_minecraft_3mf_project(
+                skin_bytes=_encode_png(arr),
+                options={"separate_by_color": False, "articulated_limbs": False},
+            )
+            self.assertEqual(proj["skin_info"]["max_colors"], 12)
+            self.assertEqual(proj["skin_info"]["color_tolerance"], 32.0)
+            p_hex = {p["color"] for p in proj["palette"]}
+            for accent in ("#FF0000", "#FFCD00", "#B88563", "#211D99"):
+                self.assertIn(accent, p_hex, f"Accent {accent} lost under default project opts: {sorted(p_hex)}")
+            p_oranges = [
+                hx for hx in p_hex
+                if int(hx[1:3], 16) >= 240 and 0x45 <= int(hx[3:5], 16) <= 0x85 and int(hx[5:7], 16) <= 0x20
+            ]
+            self.assertEqual(len(p_oranges), 1, f"Expected 1 orange shade in default project, got {p_oranges}")
+            # Charcoal drawstring noise should consolidate into the single dark/black cluster
+            dark_reps = [
+                hx for hx in p_hex
+                if int(hx[1:3], 16) <= 0x40 and int(hx[3:5], 16) <= 0x40 and int(hx[5:7], 16) <= 0x40
+            ]
+            self.assertEqual(len(dark_reps), 1, f"Expected black+charcoal merged into 1 cluster, got {dark_reps}")
+
+
+class TestVoxelizeMinecraftCharacter(unittest.TestCase):
+    def test_solid_box_dimensions_and_2nd_layer_bevels(self) -> None:
+        # Build a skin with solid base head & orthogonal Front+Right+Top 2nd-layer pixels on head edge
+        arr = np.zeros((64, 64, 4), dtype=np.uint8)
+        arr[0:16, 0:32] = [217, 160, 102, 255]  # Head base
+        arr[16:32, 0:64] = [0, 168, 175, 255]  # Torso/right leg/right arm
+        arr[48:64, 0:64] = [59, 53, 136, 255]  # Left leg/left arm
+
+        # Front outer layer top-left pixel (x=40, y=8) -> base voxel (-4, -4, 31), normal (0, -1, 0)
+        arr[8, 40] = [255, 0, 0, 255]
+        # Right outer layer top-right pixel (x=39, y=8) -> base voxel (-4, -4, 31), normal (-1, 0, 0)
+        arr[8, 39] = [0, 255, 0, 255]
+        # Top outer layer front-left pixel (x=40, y=7) -> base voxel (-4, -4, 31), normal (0, 0, 1)
+        arr[7, 40] = [0, 0, 255, 255]
+
+        res = voxelize_minecraft_character(arr, slim_arms=False, include_outer_layer=True)
+        head = res["parts_voxels"]["Head"]
+        # Base voxels present
+        self.assertIn((-4, -4, 31), head)
+        # Direct outer layer voxels
+        self.assertIn((-4, -5, 31), head)
+        self.assertIn((-5, -4, 31), head)
+        self.assertIn((-4, -4, 32), head)
+        # Edge bevels filling diagonal gaps
+        self.assertIn((-5, -5, 31), head)
+        self.assertIn((-4, -5, 32), head)
+        self.assertIn((-5, -4, 32), head)
+        # 3-way corner bevel
+        self.assertIn((-5, -5, 32), head)
+
+        # Base without outer layer has exact 8x8x8 = 512 solid head voxels & 4x4x12 = 192 arm voxels
+        base_only = voxelize_minecraft_character(arr, slim_arms=False, include_outer_layer=False)
+        self.assertEqual(len(base_only["parts_voxels"]["Head"]), 8 * 8 * 8)
+        self.assertEqual(len(base_only["parts_voxels"]["Torso"]), 8 * 4 * 12)
+        self.assertEqual(len(base_only["parts_voxels"]["Right_Arm"]), 4 * 4 * 12)
+        self.assertEqual(len(base_only["parts_voxels"]["Left_Arm"]), 4 * 4 * 12)
+        self.assertEqual(len(base_only["parts_voxels"]["Right_Leg"]), 4 * 4 * 12)
+        self.assertEqual(len(base_only["parts_voxels"]["Left_Leg"]), 4 * 4 * 12)
+
+        # Slim arms are 3x4x12 = 144 voxels each
+        slim = voxelize_minecraft_character(arr, slim_arms=True, include_outer_layer=False)
+        self.assertEqual(len(slim["parts_voxels"]["Right_Arm"]), 3 * 4 * 12)
+        self.assertEqual(len(slim["parts_voxels"]["Left_Arm"]), 3 * 4 * 12)
+
+    def test_uv_front_and_side_orientation(self) -> None:
+        arr = np.zeros((64, 64, 4), dtype=np.uint8)
+        # Head base all gray
+        arr[0:16, 0:32] = [180, 180, 180, 255]
+        # Mark viewer-left eye on front face (u=1 -> x=9, v=4 -> y=12) red
+        arr[12, 9] = [255, 0, 0, 255]
+        # Mark viewer-right eye on front face (u=6 -> x=14, v=4 -> y=12) blue
+        arr[12, 14] = [0, 0, 255, 255]
+        # Character's Right (-X) face marker (u=2 -> x=2, v=4 -> y=12) green
+        arr[12, 2] = [0, 255, 0, 255]
+        # Character's Left (+X) face marker (u=2 -> x=18, v=4 -> y=12) yellow
+        arr[12, 18] = [255, 255, 0, 255]
+
+        res = voxelize_minecraft_character(arr, include_outer_layer=False)
+        head = res["parts_voxels"]["Head"]
+        # Front is Y = -4, top is Z = 31 (so v=4 -> z=27)
+        self.assertEqual(head[(-3, -4, 27)], "#FF0000")  # u=1 -> x=-4+1=-3
+        self.assertEqual(head[(2, -4, 27)], "#0000FF")   # u=6 -> x=-4+6=2
+        # Right face is X = -4, u=2 -> y = -4 + 7 - 2 = 1
+        self.assertEqual(head[(-4, 1, 27)], "#00FF00")
+        # Left face is X = +3, u=2 -> y = -4 + 2 = -2
+        self.assertEqual(head[(3, -2, 27)], "#FFFF00")
+
+
+@unittest.skipUnless(_voxel_cad_available(), "backend.voxel_cad not yet created")
+class TestBuildMinecraft3mfProject(unittest.TestCase):
+    def test_project_schema_articulated_and_merged(self) -> None:
+        for articulated in (True, False):
+            proj = build_minecraft_3mf_project(
+                preset_id="classic_adventurer",
+                options={
+                    "voxel_size_mm": 2.5,
+                    "max_colors": 6,
+                    "include_outer_layer": True,
+                    "separate_by_color": True,
+                    "articulated_limbs": articulated,
+                    "clearance_mm": 0.20,
+                    "connector_type": "auto",
+                },
+            )
+            for key in (
+                "title",
+                "skin_info",
+                "assembled_parts",
+                "print_bed_parts",
+                "palette",
+                "connectors_summary",
+                "skin_png_base64",
+            ):
+                self.assertIn(key, proj)
+            self.assertGreater(len(proj["assembled_parts"]), 0)
+            self.assertEqual(len(proj["assembled_parts"]), len(proj["print_bed_parts"]))
+            self.assertGreater(len(proj["palette"]), 0)
+            self.assertTrue(proj["skin_png_base64"])
+
+            for part in proj["assembled_parts"]:
+                b, nm, vol = _check_manifold_quick(part["vertices"], part["triangles"])
+                self.assertEqual(b, 0, f"Boundary edges on {part['part_id']}")
+                self.assertEqual(nm, 0, f"Non-manifold edges on {part['part_id']}")
+                self.assertGreater(vol, 0.0, f"Non-positive volume on {part['part_id']}")
+                self.assertTrue(part["color"].startswith("#") and len(part["color"]) == 7)
+                self.assertEqual(len(part["explode_dir"]), 3)
+                self.assertEqual(len(part["bbox_mm"]), 3)
+
+            # Print bed parts must sit on Z = 0
+            for part in proj["print_bed_parts"]:
+                min_z = min(v[2] for v in part["vertices"])
+                self.assertAlmostEqual(min_z, 0.0, places=3, msg=f"{part['part_id']} not on Z=0")
+
+    def test_outer_layer_scale_flat_relief(self) -> None:
+        arr = np.zeros((64, 64, 4), dtype=np.uint8)
+        arr[0:16, 0:32] = [217, 160, 102, 255]  # Head base
+        arr[16:32, 0:64] = [0, 168, 175, 255]  # Torso/right leg/right arm
+        arr[48:64, 0:64] = [59, 53, 136, 255]  # Left leg/left arm
+        # Front hat pixel (40..47, 8..15) and Back hat pixel (56..63, 8..15)
+        arr[10, 43] = [255, 0, 0, 255]
+        arr[10, 59] = [0, 0, 255, 255]
+        # Top hat pixel (40..47, 0..7)
+        arr[3, 43] = [0, 255, 0, 255]
+        # Front torso jacket pixel (20..27, 36..47)
+        arr[40, 23] = [255, 205, 0, 255]
+        skin_png = _encode_png(arr)
+
+        s = 2.5
+        expected_head_depth = (8.0 + 2.0 * 0.40) * s  # 22.0 mm (vs 25.0 mm at 1.0x)
+        expected_total_height = (32.0 + 0.40) * s  # 81.0 mm (vs 82.5 mm at 1.0x)
+
+        for articulated in (True, False):
+            for sep in (True, False):
+                proj = build_minecraft_3mf_project(
+                    skin_bytes=skin_png,
+                    options={
+                        "voxel_size_mm": s,
+                        "include_outer_layer": True,
+                        "separate_by_color": sep,
+                        "articulated_limbs": articulated,
+                        "max_colors": 0,
+                        "color_tolerance": 0.0,
+                    },
+                )
+                self.assertAlmostEqual(proj["skin_info"]["outer_layer_scale"], 0.40, places=3)
+                all_y = [v[1] for p in proj["assembled_parts"] for v in p["vertices"]]
+                all_z = [v[2] for p in proj["assembled_parts"] for v in p["vertices"]]
+                self.assertAlmostEqual(max(all_y) - min(all_y), expected_head_depth, places=3)
+                self.assertAlmostEqual(max(all_z) - min(all_z), expected_total_height, places=3)
+                for part in proj["assembled_parts"]:
+                    b, nm, vol = _check_manifold_quick(part["vertices"], part["triangles"])
+                    self.assertEqual(b, 0, f"Boundary edges on {part['part_id']} (art={articulated}, sep={sep})")
+                    self.assertEqual(nm, 0, f"Non-manifold edges on {part['part_id']} (art={articulated}, sep={sep})")
+                    self.assertGreater(vol, 0.0, f"Non-positive volume on {part['part_id']}")
+
+
+class _FakeHTTPResponse:
+    def __init__(self, body: bytes, status: int = 200) -> None:
+        self._body = body
+        self.status = status
+
+    def read(self) -> bytes:
+        return self._body
+
+    def getcode(self) -> int:
+        return self.status
+
+    def __enter__(self) -> _FakeHTTPResponse:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        return False
+
+
+def _make_mojang_session_json(
+    uuid_hex: str,
+    name: str,
+    skin_url: str | None,
+    model: str | None = None,
+) -> bytes:
+    textures: dict[str, object] = {}
+    if skin_url is not None:
+        skin_obj: dict[str, object] = {"url": skin_url}
+        if model is not None:
+            skin_obj["metadata"] = {"model": model}
+        textures["SKIN"] = skin_obj
+    prop_payload = base64.b64encode(json.dumps({"textures": textures}).encode("utf-8")).decode("ascii")
+    props = [{"name": "textures", "value": prop_payload}] if textures else []
+    return json.dumps({"id": uuid_hex, "name": name, "properties": props}).encode("utf-8")
+
+
+class TestFetchMinecraftSkinByUsername(unittest.TestCase):
+    def _classic_bytes(self) -> bytes:
+        return base64.b64decode(get_preset_skins()[0]["png_base64"])
+
+    def _slim_bytes(self) -> bytes:
+        return base64.b64decode(get_preset_skins()[1]["png_base64"])
+
+    def test_invalid_usernames_raise_400(self) -> None:
+        for bad in ("", "   ", "bad name!", "a" * 17, "player-1", "hi$there"):
+            with self.assertRaises(MinecraftSkinFetchError) as ctx:
+                fetch_minecraft_skin_by_username(bad)
+            self.assertEqual(ctx.exception.status_code, 400, f"Expected 400 for {bad!r}")
+
+    def test_mojang_classic_64x64_and_http_upgrade(self) -> None:
+        uuid_hex = "069a79f444e94726a5befca90e38aaf5"
+        skin_png = self._classic_bytes()
+        seen_urls: list[str] = []
+
+        def fake_urlopen(req, timeout=8.0):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            seen_urls.append(url)
+            if "api.mojang.com" in url:
+                return _FakeHTTPResponse(json.dumps({"id": uuid_hex, "name": "Notch"}).encode("utf-8"))
+            if "sessionserver.mojang.com" in url:
+                return _FakeHTTPResponse(
+                    _make_mojang_session_json(
+                        uuid_hex,
+                        "Notch",
+                        "http://textures.minecraft.net/texture/classic123",
+                        model="classic",
+                    )
+                )
+            if url == "https://textures.minecraft.net/texture/classic123":
+                return _FakeHTTPResponse(skin_png)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            res = fetch_minecraft_skin_by_username("  notch  ")
+
+        self.assertEqual(res["username"], "Notch")
+        self.assertEqual(res["uuid"], uuid_hex)
+        self.assertFalse(res["slim_arms"])
+        self.assertFalse(res["is_legacy"])
+        self.assertEqual(res["width"], 64)
+        self.assertEqual(res["height"], 64)
+        self.assertEqual(res["source"], "mojang")
+        self.assertTrue(res["data_url"].startswith("data:image/png;base64,"))
+        self.assertIn("https://textures.minecraft.net/texture/classic123", seen_urls)
+
+    def test_mojang_slim_metadata_64x64(self) -> None:
+        uuid_hex = "853c80ef3c3749fdaa49938b674adae6"
+        # Use classic bytes to verify profile metadata overrides pixel heuristic
+        skin_png = self._classic_bytes()
+
+        def fake_urlopen(req, timeout=8.0):
+            url = req.full_url
+            if "api.mojang.com" in url:
+                return _FakeHTTPResponse(json.dumps({"id": uuid_hex, "name": "jeb_"}).encode("utf-8"))
+            if "sessionserver.mojang.com" in url:
+                return _FakeHTTPResponse(
+                    _make_mojang_session_json(
+                        uuid_hex,
+                        "jeb_",
+                        "https://textures.minecraft.net/texture/slim123",
+                        model="slim",
+                    )
+                )
+            if "textures.minecraft.net" in url:
+                return _FakeHTTPResponse(skin_png)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            res = fetch_minecraft_skin_by_username("jeb_")
+
+        self.assertEqual(res["username"], "jeb_")
+        self.assertTrue(res["slim_arms"])
+        self.assertEqual(res["source"], "mojang")
+
+    def test_mojang_uuid_and_legacy_64x32_upgrade(self) -> None:
+        uuid_hyph = "069a79f4-44e9-4726-a5be-fca90e38aaf5"
+        uuid_hex = uuid_hyph.replace("-", "")
+        legacy_png = _make_legacy_64x32_skin()
+
+        def fake_urlopen(req, timeout=8.0):
+            url = req.full_url
+            if "sessionserver.mojang.com" in url:
+                return _FakeHTTPResponse(
+                    _make_mojang_session_json(
+                        uuid_hex,
+                        "LegacyGuy",
+                        "https://textures.minecraft.net/texture/legacy64x32",
+                    )
+                )
+            if "textures.minecraft.net" in url:
+                return _FakeHTTPResponse(legacy_png)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            res = fetch_minecraft_skin_by_username(uuid_hyph)
+
+        self.assertEqual(res["username"], "LegacyGuy")
+        self.assertEqual(res["uuid"], uuid_hex)
+        self.assertTrue(res["is_legacy"])
+        self.assertEqual(res["width"], 64)
+        self.assertEqual(res["height"], 32)
+        self.assertFalse(res["slim_arms"])
+        decoded = Image.open(io.BytesIO(base64.b64decode(res["png_base64"]))).convert("RGBA")
+        self.assertEqual(decoded.size, (64, 64))
+
+    def test_mojang_404_and_204_do_not_fallback(self) -> None:
+        seen_urls: list[str] = []
+
+        def fake_404(req, timeout=8.0):
+            seen_urls.append(req.full_url)
+            raise urllib.error.HTTPError(req.full_url, 404, "Not Found", hdrs=None, fp=None)
+
+        with patch("urllib.request.urlopen", side_effect=fake_404):
+            with self.assertRaises(MinecraftSkinFetchError) as ctx:
+                fetch_minecraft_skin_by_username("NoSuchPlayer999")
+        self.assertEqual(ctx.exception.status_code, 404)
+        self.assertEqual(len(seen_urls), 1)
+        self.assertIn("api.mojang.com", seen_urls[0])
+
+        def fake_204(req, timeout=8.0):
+            return _FakeHTTPResponse(b"", status=204)
+
+        with patch("urllib.request.urlopen", side_effect=fake_204):
+            with self.assertRaises(MinecraftSkinFetchError) as ctx2:
+                fetch_minecraft_skin_by_username("NoSuchPlayer998")
+        self.assertEqual(ctx2.exception.status_code, 404)
+
+    def test_ssrf_guard_rejects_untrusted_texture_host(self) -> None:
+        uuid_hex = "069a79f444e94726a5befca90e38aaf5"
+
+        def fake_urlopen(req, timeout=8.0):
+            url = req.full_url
+            if "api.mojang.com" in url:
+                return _FakeHTTPResponse(json.dumps({"id": uuid_hex, "name": "BadHost"}).encode("utf-8"))
+            if "sessionserver.mojang.com" in url:
+                return _FakeHTTPResponse(
+                    _make_mojang_session_json(uuid_hex, "BadHost", "https://evil-minecraft.net/skin.png")
+                )
+            raise AssertionError(f"Should not fetch untrusted host: {url}")
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            with self.assertRaises(MinecraftSkinFetchError) as ctx:
+                fetch_minecraft_skin_by_username("BadHost")
+        self.assertEqual(ctx.exception.status_code, 502)
+
+    def test_mojang_503_falls_back_to_mc_heads(self) -> None:
+        slim_png = self._slim_bytes()
+
+        def fake_urlopen(req, timeout=8.0):
+            url = req.full_url
+            if "api.mojang.com" in url:
+                raise urllib.error.HTTPError(url, 503, "Service Unavailable", hdrs=None, fp=None)
+            if "mc-heads.net" in url:
+                return _FakeHTTPResponse(slim_png)
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            res = fetch_minecraft_skin_by_username("AlexUser")
+
+        self.assertEqual(res["username"], "AlexUser")
+        self.assertIsNone(res["uuid"])
+        self.assertTrue(res["slim_arms"])
+        self.assertEqual(res["source"], "mc-heads.net")
+
+    def test_total_offline_failure_raises_502(self) -> None:
+        def fake_fail(req, timeout=8.0):
+            raise urllib.error.URLError("offline")
+
+        with patch("urllib.request.urlopen", side_effect=fake_fail):
+            with self.assertRaises(MinecraftSkinFetchError) as ctx:
+                fetch_minecraft_skin_by_username("OfflineUser")
+        self.assertEqual(ctx.exception.status_code, 502)
+
+    @unittest.skipUnless(_voxel_cad_available(), "backend.voxel_cad not yet created")
+    def test_build_project_title_and_username_propagation(self) -> None:
+        raw = self._classic_bytes()
+        p_title = build_minecraft_3mf_project(
+            skin_bytes=raw,
+            options={"title": "Custom Hero", "username": "ignored", "separate_by_color": False, "articulated_limbs": False},
+        )
+        self.assertEqual(p_title["title"], "Custom Hero")
+
+        p_user = build_minecraft_3mf_project(
+            skin_bytes=raw,
+            options={"username": "Notch", "separate_by_color": False, "articulated_limbs": False},
+        )
+        self.assertEqual(p_user["title"], "Notch Minecraft Skin")
+
+        p_preset = build_minecraft_3mf_project(
+            preset_id="classic_adventurer",
+            options={"separate_by_color": False, "articulated_limbs": False},
+        )
+        self.assertEqual(p_preset["title"], "Classic Adventurer")
+
+
+if __name__ == "__main__":
+    unittest.main()

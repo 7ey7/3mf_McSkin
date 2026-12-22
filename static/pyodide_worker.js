@@ -1,0 +1,464 @@
+// PrintForge 3D Studio - Pyodide Web Worker for GitHub Pages / Browser Mode.
+// Loads the exact backend/*.py modules into WebAssembly Python (numpy + Pillow)
+// and exposes JSON-compatible RPC handlers matching server.py.
+
+importScripts("https://cdn.jsdelivr.net/pyodide/v0.27.2/full/pyodide.js");
+
+const BACKEND_FILES = [
+  "__init__.py",
+  "export_3mf.py",
+  "voxel_cad.py",
+  "minecraft_skin.py",
+];
+
+const BRIDGE_PY = `
+import base64
+import binascii
+import json
+import re
+import sys
+
+if "/home/pyodide" not in sys.path:
+    sys.path.insert(0, "/home/pyodide")
+
+from backend.export_3mf import (
+    export_3mf_bytes,
+    export_color_pack_zip,
+    validate_mesh_manifold,
+)
+from backend.minecraft_skin import (
+    build_minecraft_3mf_project,
+    get_preset_skins,
+)
+from backend.voxel_cad import (
+    build_studio_scene,
+    get_studio_templates,
+)
+
+
+def _decode_base64_png(raw):
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        raise ValueError("skin_base64 must be a string")
+    text = raw.strip()
+    if not text:
+        return None
+    if "," in text and text.lower().startswith("data:"):
+        text = text.split(",", 1)[1].strip()
+    try:
+        data = base64.b64decode(text, validate=False)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(f"Invalid base64 PNG data: {exc}") from exc
+    if not data:
+        raise ValueError("Decoded PNG payload is empty")
+    return data
+
+
+def _safe_filename(title, default="printforge_model"):
+    if not title:
+        return default
+    cleaned = re.sub(r"[^A-Za-z0-9_-]+", "_", str(title).strip())
+    cleaned = re.sub(r"_+", "_", cleaned).strip("_-").lower()
+    return cleaned[:64] if cleaned else default
+
+
+def _parse_bed_size(raw):
+    if raw is None:
+        return (220.0, 220.0)
+    if isinstance(raw, (int, float)):
+        val = max(50.0, min(600.0, float(raw)))
+        return (val, val)
+    if isinstance(raw, (list, tuple)) and len(raw) >= 2:
+        w = max(50.0, min(600.0, float(raw[0])))
+        d = max(50.0, min(600.0, float(raw[1])))
+        return (w, d)
+    if isinstance(raw, dict) and "w" in raw and "d" in raw:
+        w = max(50.0, min(600.0, float(raw["w"])))
+        d = max(50.0, min(600.0, float(raw["d"])))
+        return (w, d)
+    return (220.0, 220.0)
+
+
+def _compute_combined_bbox(parts):
+    min_x = min_y = min_z = float("inf")
+    max_x = max_y = max_z = float("-inf")
+    found = False
+    for part in parts:
+        for v in part.get("vertices") or []:
+            if len(v) < 3:
+                continue
+            found = True
+            x, y, z = float(v[0]), float(v[1]), float(v[2])
+            if x < min_x: min_x = x
+            if y < min_y: min_y = y
+            if z < min_z: min_z = z
+            if x > max_x: max_x = x
+            if y > max_y: max_y = y
+            if z > max_z: max_z = z
+    if not found:
+        return [0.0, 0.0, 0.0]
+    return [
+        round(max(0.0, max_x - min_x), 2),
+        round(max(0.0, max_y - min_y), 2),
+        round(max(0.0, max_z - min_z), 2),
+    ]
+
+
+def _validate_part_list(parts):
+    all_watertight = len(parts) > 0
+    all_orientable = len(parts) > 0
+    total_boundary = 0
+    total_non_manifold = 0
+    total_degenerate = 0
+    total_volume_mm3 = 0.0
+    total_solid_g = 0.0
+    total_est_g = 0.0
+    issues = []
+
+    for part in parts:
+        verts = part.get("vertices") or []
+        tris = part.get("triangles") or []
+        stats = validate_mesh_manifold(verts, tris)
+        b_edges = int(stats.get("boundary_edges", 0))
+        nm_edges = int(stats.get("non_manifold_edges", 0))
+        deg_tris = int(stats.get("degenerate_triangles", 0))
+        vol = max(0.0, float(stats.get("signed_volume_mm3", 0.0)))
+        wt = bool(stats.get("is_watertight", False))
+        ori = bool(stats.get("is_orientable_manifold", False))
+
+        total_boundary += b_edges
+        total_non_manifold += nm_edges
+        total_degenerate += deg_tris
+        total_volume_mm3 += vol
+        total_solid_g += float(stats.get("solid_weight_g", 0.0))
+        total_est_g += float(stats.get("estimated_weight_g", 0.0))
+
+        if not wt:
+            all_watertight = False
+            name = str(part.get("name") or part.get("part_id") or "part")
+            issues.append(f"{name} (boundary={b_edges}, non_manifold={nm_edges}, vol={vol:.2f})")
+        if not ori:
+            all_orientable = False
+
+    return {
+        "is_watertight": all_watertight,
+        "is_orientable_manifold": all_orientable,
+        "boundary_edges": total_boundary,
+        "non_manifold_edges": total_non_manifold,
+        "degenerate_triangles": total_degenerate,
+        "total_volume_mm3": round(total_volume_mm3, 2),
+        "solid_weight_g": round(total_solid_g, 2),
+        "estimated_weight_g": round(total_est_g, 2),
+        "issues": issues,
+    }
+
+
+def _compute_printability(assembled_parts, print_bed_parts, connectors_summary=None):
+    asm = _validate_part_list(assembled_parts)
+    bed = _validate_part_list(print_bed_parts)
+
+    connector_counts = {}
+    connector_roles = {"male": 0, "female": 0}
+    total_connector_endpoints = 0
+
+    for part in assembled_parts:
+        for conn in part.get("connectors") or []:
+            if not isinstance(conn, dict):
+                continue
+            ctype = str(conn.get("type") or "connector").strip().lower()
+            connector_counts[ctype] = connector_counts.get(ctype, 0) + 1
+            role = str(conn.get("role") or "").strip().lower()
+            if role in connector_roles:
+                connector_roles[role] += 1
+            total_connector_endpoints += 1
+
+    summary_pairs_by_type = {}
+    if isinstance(connectors_summary, list):
+        for item in connectors_summary:
+            if not isinstance(item, dict):
+                continue
+            ctype = str(item.get("type") or "connector").strip().lower()
+            summary_pairs_by_type[ctype] = summary_pairs_by_type.get(ctype, 0) + 1
+
+    colors = {
+        str(p.get("color", "#888888")).upper()
+        for p in assembled_parts
+        if p.get("color")
+    }
+
+    vol_cm3 = asm["total_volume_mm3"] / 1000.0
+    solid_g = asm["solid_weight_g"] if asm["solid_weight_g"] > 0 else vol_cm3 * 1.24
+    est_g = asm["estimated_weight_g"] if asm["estimated_weight_g"] > 0 else solid_g * 0.35
+
+    return {
+        "is_watertight": bool(asm["is_watertight"] and bed["is_watertight"]),
+        "assembled_watertight": bool(asm["is_watertight"]),
+        "bed_watertight": bool(bed["is_watertight"]),
+        "is_orientable_manifold": bool(
+            asm["is_orientable_manifold"] and bed["is_orientable_manifold"]
+        ),
+        "boundary_edges": asm["boundary_edges"] + bed["boundary_edges"],
+        "non_manifold_edges": asm["non_manifold_edges"] + bed["non_manifold_edges"],
+        "assembled_boundary_edges": asm["boundary_edges"],
+        "bed_boundary_edges": bed["boundary_edges"],
+        "assembled_non_manifold_edges": asm["non_manifold_edges"],
+        "bed_non_manifold_edges": bed["non_manifold_edges"],
+        "degenerate_triangles": asm["degenerate_triangles"] + bed["degenerate_triangles"],
+        "total_volume_mm3": round(asm["total_volume_mm3"], 2),
+        "total_volume_cm3": round(vol_cm3, 2),
+        "solid_weight_g": round(solid_g, 2),
+        "estimated_weight_g": round(est_g, 2),
+        "bbox_mm": _compute_combined_bbox(assembled_parts),
+        "bed_bbox_mm": _compute_combined_bbox(print_bed_parts),
+        "part_count": len(assembled_parts),
+        "bed_part_count": len(print_bed_parts),
+        "color_count": len(colors),
+        "connector_counts": connector_counts,
+        "connector_pairs_by_type": summary_pairs_by_type,
+        "connector_roles": connector_roles,
+        "total_connectors": total_connector_endpoints,
+        "total_connector_pairs": len(connectors_summary) if isinstance(connectors_summary, list) else 0,
+        "issues": (asm["issues"] + [f"[bed] {s}" for s in bed["issues"]])[:20],
+    }
+
+
+def _generate_minecraft(payload):
+    preset_id = payload.get("preset_id")
+    skin_b64 = payload.get("skin_base64")
+    skin_bytes = _decode_base64_png(skin_b64) if skin_b64 else None
+    if skin_bytes is not None:
+        preset_id = None
+    elif not preset_id:
+        preset_id = "classic_adventurer"
+
+    raw_options = payload.get("options")
+    options = dict(raw_options) if isinstance(raw_options, dict) else {}
+
+    if "bed_size_mm" not in options and "bed_size_mm" in payload:
+        options["bed_size_mm"] = payload["bed_size_mm"]
+    bed_w, bed_d = _parse_bed_size(options.get("bed_size_mm"))
+    options["bed_size_mm"] = [bed_w, bed_d]
+
+    explicit_title = str(payload["title"]).strip() if payload.get("title") else ""
+    if explicit_title:
+        options["title"] = explicit_title
+
+    result = build_minecraft_3mf_project(
+        skin_bytes=skin_bytes,
+        preset_id=preset_id,
+        options=options,
+    )
+    if explicit_title:
+        result["title"] = explicit_title
+    result["printability"] = _compute_printability(
+        result.get("assembled_parts") or [],
+        result.get("print_bed_parts") or [],
+        result.get("connectors_summary") or [],
+    )
+    result["bed_size_mm"] = [bed_w, bed_d]
+    return result
+
+
+def _generate_studio(payload):
+    primitives = payload.get("primitives") or []
+    voxels = payload.get("voxels") or []
+    if not isinstance(primitives, list):
+        raise ValueError("primitives must be a list")
+    if not isinstance(voxels, list):
+        raise ValueError("voxels must be a list")
+
+    voxel_size_mm = max(0.5, min(20.0, float(payload.get("voxel_size_mm", 2.5))))
+    separate_by_color = bool(payload.get("separate_by_color", True))
+    clearance_mm = max(0.05, min(1.0, float(payload.get("clearance_mm", 0.20))))
+    connector_type = str(payload.get("connector_type", "auto") or "auto")
+    voxel_fusion = bool(payload.get("voxel_fusion", False))
+    bed_size = _parse_bed_size(payload.get("bed_size_mm"))
+
+    result = build_studio_scene(
+        primitives=primitives,
+        voxels=voxels,
+        voxel_size_mm=voxel_size_mm,
+        separate_by_color=separate_by_color,
+        clearance_mm=clearance_mm,
+        connector_type=connector_type,
+        bed_size_mm=bed_size,
+        voxel_fusion=voxel_fusion,
+    )
+    result["printability"] = _compute_printability(
+        result.get("assembled_parts") or [],
+        result.get("print_bed_parts") or [],
+        result.get("connectors_summary") or [],
+    )
+    result["bed_size_mm"] = [bed_size[0], bed_size[1]]
+    if payload.get("title"):
+        result["title"] = str(payload["title"])
+    else:
+        result.setdefault("title", "PrintForge Studio Model")
+    return result
+
+
+def pf_presets():
+    return json.dumps({
+        "minecraft_skins": get_preset_skins(),
+        "studio_templates": get_studio_templates(),
+    }, separators=(",", ":"))
+
+
+def pf_minecraft_generate(payload_json):
+    payload = json.loads(payload_json)
+    return json.dumps(_generate_minecraft(payload), separators=(",", ":"))
+
+
+def pf_studio_generate(payload_json):
+    payload = json.loads(payload_json)
+    return json.dumps(_generate_studio(payload), separators=(",", ":"))
+
+
+def pf_export_3mf(payload_json):
+    payload = json.loads(payload_json)
+    export_mode = str(payload.get("export_mode") or "assembled").strip().lower()
+    if export_mode not in ("assembled", "separated", "color_pack_zip"):
+        raise ValueError(f"Invalid export_mode '{export_mode}'.")
+
+    source = str(payload.get("source") or "minecraft").strip().lower()
+    if source not in ("minecraft", "studio"):
+        raise ValueError(f"Invalid source '{source}'.")
+
+    params = payload
+    if isinstance(payload.get("params"), dict):
+        merged = dict(payload["params"])
+        for k, v in payload.items():
+            if k != "params" and k not in merged:
+                merged[k] = v
+        params = merged
+
+    project = _generate_minecraft(params) if source == "minecraft" else _generate_studio(params)
+    title = str(params.get("title") or project.get("title") or "PrintForge Model").strip()
+    slug = _safe_filename(title)
+    bed_size = _parse_bed_size(params.get("bed_size_mm") or project.get("bed_size_mm"))
+
+    assembled_parts = project.get("assembled_parts") or []
+    print_bed_parts = project.get("print_bed_parts") or []
+
+    if export_mode == "assembled":
+        if not assembled_parts:
+            raise ValueError("No assembled parts available to export")
+        blob = export_3mf_bytes(assembled_parts, mode="assembled", title=title, bed_size_mm=bed_size)
+        return (blob, f"{slug}_assembled.3mf", "model/3mf")
+    if export_mode == "separated":
+        if not print_bed_parts:
+            raise ValueError("No print-bed parts available to export")
+        blob = export_3mf_bytes(print_bed_parts, mode="separated", title=title, bed_size_mm=bed_size)
+        return (blob, f"{slug}_snapfit_parts.3mf", "model/3mf")
+    if not print_bed_parts:
+        raise ValueError("No print-bed parts available to export")
+    blob = export_color_pack_zip(print_bed_parts, title=title, bed_size_mm=bed_size)
+    return (blob, f"{slug}_color_pack.zip", "application/zip")
+`;
+
+let pyodideInstance = null;
+let initPromise = null;
+
+function sendProgress(message) {
+  self.postMessage({ type: "progress", message });
+}
+
+async function ensureInitialized() {
+  if (pyodideInstance) return pyodideInstance;
+  if (initPromise) return initPromise;
+
+  initPromise = (async () => {
+    sendProgress("Loading Python runtime (Pyodide)…");
+    const pyodide = await loadPyodide();
+
+    sendProgress("Loading numpy & Pillow…");
+    await pyodide.loadPackage(["numpy", "pillow"]);
+
+    sendProgress("Loading PrintForge backend modules…");
+    pyodide.FS.mkdirTree("/home/pyodide/backend");
+
+    const fetched = await Promise.all(
+      BACKEND_FILES.map(async (file) => {
+        const url = new URL(`../backend/${file}`, self.location.href);
+        const resp = await fetch(url);
+        if (!resp.ok) {
+          throw new Error(`Failed to fetch backend/${file} (HTTP ${resp.status})`);
+        }
+        return { file, content: await resp.text() };
+      })
+    );
+    for (const item of fetched) {
+      pyodide.FS.writeFile(`/home/pyodide/backend/${item.file}`, item.content, { encoding: "utf8" });
+    }
+
+    pyodide.runPython(BRIDGE_PY);
+    pyodideInstance = pyodide;
+    sendProgress("Ready");
+    return pyodide;
+  })();
+
+  return initPromise;
+}
+
+self.onmessage = async (event) => {
+  const msg = event.data || {};
+  const { id, type, payload } = msg;
+
+  try {
+    const pyodide = await ensureInitialized();
+
+    if (type === "init") {
+      self.postMessage({ id, ok: true, result: { ready: true } });
+      return;
+    }
+
+    if (type === "presets") {
+      const jsonStr = pyodide.globals.get("pf_presets")();
+      self.postMessage({ id, ok: true, result: JSON.parse(jsonStr) });
+      return;
+    }
+
+    if (type === "minecraft_generate") {
+      const jsonStr = pyodide.globals.get("pf_minecraft_generate")(JSON.stringify(payload || {}));
+      self.postMessage({ id, ok: true, result: JSON.parse(jsonStr) });
+      return;
+    }
+
+    if (type === "studio_generate") {
+      const jsonStr = pyodide.globals.get("pf_studio_generate")(JSON.stringify(payload || {}));
+      self.postMessage({ id, ok: true, result: JSON.parse(jsonStr) });
+      return;
+    }
+
+    if (type === "export_3mf") {
+      const resProxy = pyodide.globals.get("pf_export_3mf")(JSON.stringify(payload || {}));
+      try {
+        const pyBytes = resProxy.get(0);
+        const filename = resProxy.get(1);
+        const contentType = resProxy.get(2);
+        const view = pyBytes.toJs();
+        pyBytes.destroy();
+        // Copy out of WASM heap so transfer never detaches Pyodide memory
+        const copy = new Uint8Array(view.length);
+        copy.set(view);
+        const buffer = copy.buffer;
+        self.postMessage(
+          { id, ok: true, result: { buffer, filename, content_type: contentType } },
+          [buffer]
+        );
+      } finally {
+        resProxy.destroy();
+      }
+      return;
+    }
+
+    throw new Error(`Unknown worker message type: ${type}`);
+  } catch (err) {
+    self.postMessage({
+      id,
+      ok: false,
+      error: err && err.message ? err.message : String(err),
+    });
+  }
+};
