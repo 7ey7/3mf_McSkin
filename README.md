@@ -5,7 +5,7 @@ Browser-basierter **Multi-Color 3D-Druck-Generator** für Minecraft-Skins und pa
 ## Live-Demo (GitHub Pages)
 
 ```
-https://<user>.github.io/<repo>/
+https://7ey7.github.io/pixelstudio/
 ```
 
 (z. B. `https://7ey7.github.io/pixelstudio/`)
