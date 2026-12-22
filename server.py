@@ -29,8 +29,11 @@ if str(ROOT_DIR) not in sys.path:
 STATIC_DIR = (ROOT_DIR / "static").resolve()
 
 from backend.export_3mf import (  # noqa: E402
+    FDM_MATERIAL_PROFILES,
+    analyze_fdm_dfm,
     export_3mf_bytes,
     export_color_pack_zip,
+    export_stl_bytes,
     validate_mesh_manifold,
 )
 from backend.minecraft_skin import (  # noqa: E402
@@ -189,9 +192,17 @@ def _compute_printability(
     assembled_parts: list[dict[str, Any]],
     print_bed_parts: list[dict[str, Any]],
     connectors_summary: list[dict[str, Any]] | None = None,
+    nozzle_mm: float = 0.4,
+    material: str = "PLA",
 ) -> dict[str, Any]:
     asm = _validate_part_list(assembled_parts)
     bed = _validate_part_list(print_bed_parts)
+
+    dfm = analyze_fdm_dfm(
+        print_bed_parts,
+        nozzle_mm=float(nozzle_mm),
+        material=str(material or "PLA"),
+    )
 
     connector_counts: dict[str, int] = {}
     connector_roles: dict[str, int] = {"male": 0, "female": 0}
@@ -224,8 +235,8 @@ def _compute_printability(
     }
 
     vol_cm3 = asm["total_volume_mm3"] / 1000.0
-    solid_g = asm["solid_weight_g"] if asm["solid_weight_g"] > 0 else vol_cm3 * 1.24
-    est_g = asm["estimated_weight_g"] if asm["estimated_weight_g"] > 0 else solid_g * 0.35
+    solid_g = round(vol_cm3 * float(dfm["density_g_cm3"]), 2)
+    est_g = round(solid_g * 0.35, 2)
 
     return {
         "is_watertight": bool(asm["is_watertight"] and bed["is_watertight"]),
@@ -243,8 +254,11 @@ def _compute_printability(
         "degenerate_triangles": asm["degenerate_triangles"] + bed["degenerate_triangles"],
         "total_volume_mm3": round(asm["total_volume_mm3"], 2),
         "total_volume_cm3": round(vol_cm3, 2),
-        "solid_weight_g": round(solid_g, 2),
-        "estimated_weight_g": round(est_g, 2),
+        "solid_weight_g": solid_g,
+        "estimated_weight_g": est_g,
+        "material": dfm["material"],
+        "nozzle_mm": dfm["nozzle_mm"],
+        "dfm": dfm,
         "bbox_mm": _compute_combined_bbox(assembled_parts),
         "bed_bbox_mm": _compute_combined_bbox(print_bed_parts),
         "part_count": len(assembled_parts),
@@ -291,8 +305,14 @@ def _generate_minecraft(payload: dict[str, Any]) -> dict[str, Any]:
     assembled_parts = result.get("assembled_parts") or []
     print_bed_parts = result.get("print_bed_parts") or []
     connectors_summary = result.get("connectors_summary") or []
+    nozzle_mm = float(options.get("nozzle_mm", payload.get("nozzle_mm", 0.4)))
+    material = str(options.get("material", payload.get("material", "PLA")) or "PLA")
     result["printability"] = _compute_printability(
-        assembled_parts, print_bed_parts, connectors_summary
+        assembled_parts,
+        print_bed_parts,
+        connectors_summary,
+        nozzle_mm=nozzle_mm,
+        material=material,
     )
     result["bed_size_mm"] = [bed_w, bed_d]
     return result
@@ -332,8 +352,14 @@ def _generate_studio(payload: dict[str, Any]) -> dict[str, Any]:
     assembled_parts = result.get("assembled_parts") or []
     print_bed_parts = result.get("print_bed_parts") or []
     connectors_summary = result.get("connectors_summary") or []
+    nozzle_mm = float(payload.get("nozzle_mm", 0.4))
+    material = str(payload.get("material", "PLA") or "PLA")
     result["printability"] = _compute_printability(
-        assembled_parts, print_bed_parts, connectors_summary
+        assembled_parts,
+        print_bed_parts,
+        connectors_summary,
+        nozzle_mm=nozzle_mm,
+        material=material,
     )
     result["bed_size_mm"] = [bed_size[0], bed_size[1]]
     if payload.get("title"):
@@ -560,9 +586,9 @@ class PrintForgeHandler(BaseHTTPRequestHandler):
 
     def _handle_export_3mf(self, payload: dict[str, Any]) -> None:
         export_mode = str(payload.get("export_mode") or "assembled").strip().lower()
-        if export_mode not in ("assembled", "separated", "color_pack_zip"):
+        if export_mode not in ("assembled", "separated", "color_pack_zip", "stl"):
             raise ValueError(
-                f"Invalid export_mode '{export_mode}'. Expected assembled, separated, or color_pack_zip."
+                f"Invalid export_mode '{export_mode}'. Expected assembled, separated, color_pack_zip, or stl."
             )
 
         source = str(payload.get("source") or "minecraft").strip().lower()
@@ -616,6 +642,14 @@ class PrintForgeHandler(BaseHTTPRequestHandler):
             )
             filename = f"{slug}_snapfit_parts.3mf"
             content_type = "model/3mf"
+        elif export_mode == "stl":
+            stl_layout = str(params.get("stl_layout", "separated") or "separated").strip().lower()
+            target_parts = print_bed_parts if stl_layout == "separated" else assembled_parts
+            if not target_parts:
+                raise ValueError("No parts available to export as STL")
+            blob = export_stl_bytes(target_parts, title=title)
+            filename = f"{slug}_cad_parts.stl"
+            content_type = "model/stl"
         else:
             if not print_bed_parts:
                 raise ValueError("No print-bed parts available to export")

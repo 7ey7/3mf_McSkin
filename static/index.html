@@ -277,7 +277,7 @@
             <section class="card">
               <div class="card-header">
                 <h2>Add Primitive</h2>
-                <span class="badge-subtle">8 Shapes</span>
+                <span class="badge-subtle">11 Shapes</span>
               </div>
               <div class="shape-grid">
                 <button type="button" class="shape-btn" data-shape="box">
@@ -311,6 +311,18 @@
                 <button type="button" class="shape-btn" data-shape="pyramid">
                   <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 3.5 20 17l-8 3.5L4 17l8-13.5Z"/><path d="M12 3.5v17"/></svg>
                   Pyramid
+                </button>
+                <button type="button" class="shape-btn" data-shape="chamfered_boss">
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M6 19h12l-2-3V6H8v10l-2 3Z"/><circle cx="12" cy="10" r="2.2"/></svg>
+                  M3 Boss
+                </button>
+                <button type="button" class="shape-btn" data-shape="spur_gear">
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="4"/><circle cx="12" cy="12" r="7.5" stroke-dasharray="3.2 2.2"/></svg>
+                  Spur Gear
+                </button>
+                <button type="button" class="shape-btn" data-shape="mounting_plate">
+                  <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3.5" y="5.5" width="17" height="13" rx="2"/><circle cx="7" cy="9" r="1.2"/><circle cx="17" cy="9" r="1.2"/><circle cx="7" cy="15" r="1.2"/><circle cx="17" cy="15" r="1.2"/></svg>
+                  Mount Plate
                 </button>
               </div>
             </section>
@@ -524,6 +536,23 @@
               <span id="manifold-badge-text">Initializing...</span>
             </div>
 
+            <div class="dfm-profile-row">
+              <select id="dfm-material-select" class="input-select" aria-label="Filament material">
+                <option value="PLA" selected>PLA (1.24 g/cm³)</option>
+                <option value="PETG">PETG (1.27 g/cm³)</option>
+                <option value="ABS">ABS (1.04 g/cm³)</option>
+                <option value="ASA">ASA (1.07 g/cm³)</option>
+                <option value="TPU">TPU (1.21 g/cm³)</option>
+              </select>
+              <select id="dfm-nozzle-select" class="input-select" aria-label="Nozzle width">
+                <option value="0.2">0.2 mm</option>
+                <option value="0.4" selected>0.4 mm</option>
+                <option value="0.6">0.6 mm</option>
+                <option value="0.8">0.8 mm</option>
+              </select>
+              <button type="button" class="btn btn-accent btn-sm" id="apply-dfm-clearance-btn" title="Apply GemCAD recommended FDM clearance for selected material">Auto Fit</button>
+            </div>
+
             <div class="metrics-grid">
               <div class="metric-box metric-span-2">
                 <span class="metric-label">Bounding Box (W × D × H)</span>
@@ -538,14 +567,30 @@
                 <span id="metric-volume" class="metric-value mono">—</span>
               </div>
               <div class="metric-box">
-                <span class="metric-label">Est. PLA (35%)</span>
+                <span class="metric-label" id="metric-weight-est-label">Est. PLA (35%)</span>
                 <span id="metric-weight-est" class="metric-value mono">—</span>
               </div>
               <div class="metric-box">
-                <span class="metric-label">Solid PLA</span>
+                <span class="metric-label" id="metric-weight-solid-label">Solid PLA</span>
                 <span id="metric-weight-solid" class="metric-value mono">—</span>
               </div>
             </div>
+
+            <div class="sub-header mt-10">
+              <span>Additive DFM Check</span>
+              <span id="dfm-status-pill" class="dfm-pill dfm-pending">—</span>
+            </div>
+            <div class="dfm-metrics">
+              <div class="dfm-stat">
+                <span>Support-Free Parts</span>
+                <strong id="dfm-support-free" class="mono">—</strong>
+              </div>
+              <div class="dfm-stat">
+                <span>Min Wall Target</span>
+                <strong id="dfm-min-wall" class="mono">—</strong>
+              </div>
+            </div>
+            <ul id="dfm-warnings" class="dfm-warnings hidden"></ul>
 
             <div class="sub-header mt-10">
               <span>Glue-Free Connectors</span>
@@ -601,6 +646,16 @@
                 <span>
                   <strong>Export Per-Color .3mf Pack</strong>
                   <small>.zip with one plate per color + guide</small>
+                </span>
+              </button>
+              <button type="button" class="btn btn-export" data-export="stl">
+                <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round">
+                  <path d="M10 2.5 17 7v6l-7 4.5L3 13V7l7-4.5Z" />
+                  <path d="M10 2.5v15M3 7l7 4.5L17 7" opacity="0.65" />
+                </svg>
+                <span>
+                  <strong>Export Binary .STL</strong>
+                  <small>Universal CAD &amp; slicer mesh</small>
                 </span>
               </button>
             </div>

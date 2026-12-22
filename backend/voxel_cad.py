@@ -1151,6 +1151,27 @@ def _split_coplanar_patch_by_line(
     triangles[:] = kept_tris
 
 
+def _snap_oct_ring(rad: float, role: str, is_mouth: bool = False) -> list[tuple[float, float]]:
+    """
+    8-vertex chamfered octagon ring oriented flat-to-axes.
+    For ``role == 'female'``, adds a subtle self-supporting bridge-sag teardrop
+    peak (+min(0.22, 0.14 * rad)) on the top two vertices (sin(ang) > 0.8) so
+    horizontally printed sockets resist top-layer FDM sag while keeping lateral
+    retention tight, and uses a larger elephant's-foot-friendly mouth lead-in.
+    """
+    r = float(rad)
+    if is_mouth and role == "female":
+        r += min(0.40, 0.28 * max(r, 0.5))
+    peak = min(0.22, 0.14 * r) if role == "female" else 0.0
+    pts: list[tuple[float, float]] = []
+    for k in range(8):
+        ang = (k + 0.5) * (2.0 * math.pi / 8.0)
+        sa = math.sin(ang)
+        rk = r + (peak if (peak > 0.0 and sa > 0.8) else 0.0)
+        pts.append((rk * math.cos(ang), rk * sa))
+    return pts
+
+
 def _connector_polygon_2d(
     connector_type: str,
     r_m: float,
@@ -1177,16 +1198,9 @@ def _connector_polygon_2d(
             (-half_neck, half_len - ch),
             (-half_neck, -half_len + ch),
         ]
-    # Octagonal chamfered-square snap peg (prevents rotation & prints cleanly)
+    # Octagonal chamfered-square snap peg (with teardrop peak & chamfer lead-in on female)
     r = r_m + (clearance_mm if role == "female" else 0.0)
-    if is_mouth and role == "female":
-        r += 0.26
-    pts: list[tuple[float, float]] = []
-    # 8-vertex regular octagon oriented flat-to-axes
-    for k in range(8):
-        ang = (k + 0.5) * (2.0 * math.pi / 8.0)
-        pts.append((r * math.cos(ang), r * math.sin(ang)))
-    return pts
+    return _snap_oct_ring(r, role=role, is_mouth=is_mouth)
 
 
 def _connector_rings_local(
@@ -1203,12 +1217,6 @@ def _connector_rings_local(
     """
     L = max(0.8, float(length_mm))
     tol = max(0.05, float(clearance_mm))
-
-    def _oct(rad: float) -> list[tuple[float, float]]:
-        return [
-            (rad * math.cos((k + 0.5) * math.pi / 4.0), rad * math.sin((k + 0.5) * math.pi / 4.0))
-            for k in range(8)
-        ]
 
     def _rect8(hx: float, hy: float) -> list[tuple[float, float]]:
         ch = min(0.28, 0.25 * min(hx, hy))
@@ -1248,25 +1256,25 @@ def _connector_rings_local(
         ch = min(0.55, 0.25 * L, 0.35 * r_m)
         tip_r = max(0.30, r_m - ch)
         return [
-            (0.0, _oct(r_m)),
-            (0.50 * L, _oct(r_m)),
-            (0.65 * L, _oct(r_m + ridge)),
-            (0.80 * L, _oct(r_m)),
-            (L - ch, _oct(r_m)),
-            (L, _oct(tip_r)),
+            (0.0, _snap_oct_ring(r_m, "male")),
+            (0.50 * L, _snap_oct_ring(r_m, "male")),
+            (0.65 * L, _snap_oct_ring(r_m + ridge, "male")),
+            (0.80 * L, _snap_oct_ring(r_m, "male")),
+            (L - ch, _snap_oct_ring(r_m, "male")),
+            (L, _snap_oct_ring(tip_r, "male")),
         ]
-    # female snap socket
+    # female snap socket (with teardrop bridge-sag relief & elephant's-foot lead-in chamfer)
     r_f = r_m + tol
     L_f = L + 0.35
     groove = min(0.12, 0.10 * r_m)
-    mouth_ch = min(0.32, 0.20 * L_f)
+    mouth_ch = min(0.40, 0.24 * L_f)
     return [
-        (0.0, _oct(r_f + 0.26)),
-        (-mouth_ch, _oct(r_f)),
-        (-0.50 * L, _oct(r_f)),
-        (-0.65 * L, _oct(r_f + groove)),
-        (-0.80 * L, _oct(r_f)),
-        (-L_f, _oct(r_f)),
+        (0.0, _snap_oct_ring(r_f, "female", is_mouth=True)),
+        (-mouth_ch, _snap_oct_ring(r_f, "female")),
+        (-0.50 * L, _snap_oct_ring(r_f, "female")),
+        (-0.65 * L, _snap_oct_ring(r_f + groove, "female")),
+        (-0.80 * L, _snap_oct_ring(r_f, "female")),
+        (-L_f, _snap_oct_ring(r_f, "female")),
     ]
 
 
@@ -1911,7 +1919,12 @@ def _rotate_part_best_for_bed(part: dict[str, Any]) -> dict[str, Any]:
         on_bed = (r_norms[:, 2] < -0.95) & (tri_min_z <= min_z + 0.08) & (tri_max_z <= min_z + 0.12)
         contact_area = float(areas[on_bed].sum())
 
-        score = contact_area * 10.0 - height * 2.0
+        # Penalize unsupported downward overhangs (>45 deg from vertical, elevated above bed chamfer)
+        tri_cz = (rv0[:, 2] + rv1[:, 2] + rv2[:, 2]) / 3.0
+        overhang_mask = (r_norms[:, 2] < -0.7071) & (tri_cz > min_z + 0.45)
+        overhang_area = float(areas[overhang_mask].sum())
+
+        score = contact_area * 10.0 - overhang_area * 12.0 - height * 2.0
 
         # Avoid male pegs pointing straight down (-Z); prefer +Z!
         for ax in male_axes:
@@ -2932,6 +2945,254 @@ def _gen_sphere(w: float, d: float, h: float, rings: int = 16, segs: int = 28) -
     return verts, tris
 
 
+def _gen_chamfered_boss(w: float, d: float, h: float, sides: int = 32) -> tuple[list[list[float]], list[list[int]]]:
+    """M3 stand-off / heat-set boss with 45° flared skirt, vertical through-bore, and top lead-in chamfer."""
+    hz = h * 0.5
+    base_r = 0.5 * min(w, d)
+    shaft_r = 0.78 * base_r
+    bore_r = max(0.3, min(2.05, 0.34 * base_r, 0.68 * shaft_r))
+    skirt_h = min(0.28 * h, max(0.25, base_r - shaft_r))
+    lead_h = min(0.55, 0.14 * h)
+    lead_r = min(0.88 * shaft_r, bore_r + min(0.45, 0.35 * (shaft_r - bore_r)))
+
+    profile: list[tuple[float, float]] = [
+        (base_r, -hz),
+        (shaft_r, -hz + skirt_h),
+        (shaft_r, hz),
+        (lead_r, hz),
+        (bore_r, hz - lead_h),
+        (bore_r, -hz),
+    ]
+    n = max(12, int(sides))
+    verts: list[list[float]] = []
+    for rad, z in profile:
+        for i in range(n):
+            ang = 2.0 * math.pi * i / n
+            verts.append([rad * math.cos(ang), rad * math.sin(ang), z])
+
+    m = len(profile)
+    tris: list[list[int]] = []
+    for ri in range(m):
+        rj = (ri + 1) % m
+        for i in range(n):
+            jn = (i + 1) % n
+            a, b = ri * n + i, ri * n + jn
+            c, e = rj * n + jn, rj * n + i
+            tris.append([a, b, c])
+            tris.append([a, c, e])
+    return verts, tris
+
+
+def _gen_spur_gear(w: float, d: float, h: float) -> tuple[list[list[float]], list[list[int]]]:
+    """Involute-style spur gear with star-convex tooth profile and central circular shaft bore."""
+    outer_r = 0.5 * min(w, d)
+    root_r = 0.76 * outer_r
+    teeth = max(8, min(28, int(round(min(w, d) / 2.2))))
+    bore_r = max(0.4, min(0.68 * root_r, max(1.5, 0.18 * min(w, d))))
+    hz = h * 0.5
+
+    # 4 perimeter stations per tooth (strictly increasing CCW angles -> star-convex around origin)
+    pitch = 2.0 * math.pi / teeth
+    phases = (0.0, 0.24, 0.52, 0.76)
+    radii = (root_r, outer_r, outer_r, root_r)
+    pts_outer: list[tuple[float, float]] = []
+    pts_bore: list[tuple[float, float]] = []
+    for t in range(teeth):
+        base_ang = t * pitch
+        for ph, rad in zip(phases, radii):
+            ang = base_ang + ph * pitch
+            pts_outer.append((rad * math.cos(ang), rad * math.sin(ang)))
+            pts_bore.append((bore_r * math.cos(ang), bore_r * math.sin(ang)))
+
+    n = len(pts_outer)
+    verts: list[list[float]] = []
+    for x, y in pts_outer:
+        verts.append([x, y, -hz])
+    for x, y in pts_outer:
+        verts.append([x, y, hz])
+    for x, y in pts_bore:
+        verts.append([x, y, hz])
+    for x, y in pts_bore:
+        verts.append([x, y, -hz])
+
+    tris: list[list[int]] = []
+    for i in range(n):
+        jn = (i + 1) % n
+        for r0 in range(4):
+            r1 = (r0 + 1) % 4
+            a, b = r0 * n + i, r0 * n + jn
+            c, e = r1 * n + jn, r1 * n + i
+            tris.append([a, b, c])
+            tris.append([a, c, e])
+    return verts, tris
+
+
+def _gen_mounting_plate(w: float, d: float, h: float) -> tuple[list[list[float]], list[list[int]]]:
+    """
+    4-hole chamfered mounting flange plate built on a clean 3x3 grid:
+      - 4 corner cells carry circular M3 clearance through-holes + outer corner bevels
+      - 4 side bridge cells + 1 center cell are pure flat solid quads (zero holes!)
+        so stacked bosses, hubs, and snap-fit connectors stitch cleanly onto flat faces.
+    Welded shared vertices along internal seams, zero internal walls, 100% 2-manifold.
+    """
+    hx, hy, hz = w * 0.5, d * 0.5, h * 0.5
+    if w < 10.0 or d < 10.0:
+        return _gen_box(w, d, h)
+
+    hole_r = max(0.8, min(1.8, 0.10 * min(w, d)))
+    # Corner cell width/height guaranteed large enough for hole + walls
+    cw = max(hole_r * 2.0 + 2.4, min(hx * 0.72, 0.28 * w))
+    ch = max(hole_r * 2.0 + 2.4, min(hy * 0.72, 0.28 * d))
+    if cw >= hx - 0.5 or ch >= hy - 0.5:
+        return _gen_box(w, d, h)
+
+    x_split = hx - cw  # inner vertical grid lines at -x_split, +x_split
+    y_split = hy - ch  # inner horizontal grid lines at -y_split, +y_split
+    corner_ch = min(2.6, 0.14 * min(w, d), 0.32 * min(cw, ch))
+
+    vmap: dict[tuple[float, float, float], int] = {}
+    verts: list[list[float]] = []
+    tris: list[list[int]] = []
+
+    def _vid(x: float, y: float, z: float) -> int:
+        key = (round(x, 5), round(y, 5), round(z, 5))
+        idx = vmap.get(key)
+        if idx is None:
+            idx = len(verts)
+            vmap[key] = idx
+            verts.append([float(x), float(y), float(z)])
+        return idx
+
+    def _emit_solid_cell(x0: float, x1: float, y0: float, y1: float) -> None:
+        ot00, ot10, ot11, ot01 = _vid(x0, y0, hz), _vid(x1, y0, hz), _vid(x1, y1, hz), _vid(x0, y1, hz)
+        ob00, ob10, ob11, ob01 = _vid(x0, y0, -hz), _vid(x1, y0, -hz), _vid(x1, y1, -hz), _vid(x0, y1, -hz)
+        # Top (+Z) and bottom (-Z)
+        tris.extend([[ot00, ot10, ot11], [ot00, ot11, ot01]])
+        tris.extend([[ob00, ob11, ob10], [ob00, ob01, ob11]])
+        # Exterior side walls only (touching ±hx or ±hy)
+        if abs(y0 + hy) < 1e-5:
+            tris.extend([[ob00, ob10, ot10], [ob00, ot10, ot00]])
+        if abs(y1 - hy) < 1e-5:
+            tris.extend([[ob11, ob01, ot01], [ob11, ot01, ot11]])
+        if abs(x0 + hx) < 1e-5:
+            tris.extend([[ob01, ob00, ot00], [ob01, ot00, ot01]])
+        if abs(x1 - hx) < 1e-5:
+            tris.extend([[ob10, ob11, ot11], [ob10, ot11, ot10]])
+
+    # Emit 5 solid cells (center + 4 side bridges)
+    _emit_solid_cell(-x_split, x_split, -y_split, y_split)  # center
+    _emit_solid_cell(-x_split, x_split, y_split, hy)        # north
+    _emit_solid_cell(-x_split, x_split, -hy, -y_split)      # south
+    _emit_solid_cell(x_split, hx, -y_split, y_split)        # east
+    _emit_solid_cell(-hx, -x_split, -y_split, y_split)      # west
+
+    # Emit 4 corner cells with circular M3 clearance hole & chamfered exterior corner
+    for sx in (-1.0, 1.0):
+        for sy in (-1.0, 1.0):
+            x0, x1 = (x_split, hx) if sx > 0 else (-hx, -x_split)
+            y0, y1 = (y_split, hy) if sy > 0 else (-hy, -y_split)
+            cx = 0.5 * (x0 + x1)
+            cy = 0.5 * (y0 + y1)
+            ext_x = hx if sx > 0 else -hx
+            ext_y = hy if sy > 0 else -hy
+
+            raw_corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+            ext_idx = next(
+                idx for idx, (px, py) in enumerate(raw_corners)
+                if abs(px - ext_x) < 1e-6 and abs(py - ext_y) < 1e-6
+            )
+            # Single clean perimeter loop (5 vertices with beveled exterior corner; exact single
+            # edge along each interior seam matching the adjacent solid cell's vertices!).
+            outer_pts: list[tuple[float, float]] = []
+            for e_idx in range(4):
+                p0 = raw_corners[e_idx]
+                p1 = raw_corners[(e_idx + 1) % 4]
+                if e_idx == ext_idx and corner_ch > 0.15:
+                    dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+                    el = math.hypot(dx, dy)
+                    outer_pts.append((p0[0] + dx / el * corner_ch, p0[1] + dy / el * corner_ch))
+                elif (e_idx + 1) % 4 == ext_idx and corner_ch > 0.15:
+                    dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+                    el = math.hypot(dx, dy)
+                    outer_pts.append(p0)
+                    outer_pts.append((p1[0] - dx / el * corner_ch, p1[1] - dy / el * corner_ch))
+                else:
+                    outer_pts.append(p0)
+
+            # Subdivide exterior edges + bevel smoothly while keeping interior seam edges UNSPLIT (1 edge each!)
+            sub_outer: list[tuple[float, float]] = []
+            k_len = len(outer_pts)
+            for i in range(k_len):
+                p0 = outer_pts[i]
+                p1 = outer_pts[(i + 1) % k_len]
+                is_seam = (
+                    (abs(p0[0] - sx * x_split) < 1e-5 and abs(p1[0] - sx * x_split) < 1e-5)
+                    or (abs(p0[1] - sy * y_split) < 1e-5 and abs(p1[1] - sy * y_split) < 1e-5)
+                )
+                steps = 1 if is_seam else 4
+                for st in range(steps):
+                    t = st / steps
+                    sub_outer.append((p0[0] + (p1[0] - p0[0]) * t, p0[1] + (p1[1] - p0[1]) * t))
+
+            # Build strictly matched angular hole ring (extra mid-nodes along interior seam angles for roundness)
+            n = len(sub_outer)
+            bore_pts: list[tuple[float, float]] = [
+                (cx + hole_r * math.cos(math.atan2(py - cy, px - cx)), cy + hole_r * math.sin(math.atan2(py - cy, px - cx)))
+                for px, py in sub_outer
+            ]
+            # Collect extra curved bore points per interior seam so the M3 hole looks smooth and round!
+            for i in range(n):
+                jn = (i + 1) % n
+                ox0, oy0 = sub_outer[i]
+                ox1, oy1 = sub_outer[jn]
+                bx0, by0 = bore_pts[i]
+                bx1, by1 = bore_pts[jn]
+                is_seam = (
+                    (abs(ox0 - sx * x_split) < 1e-5 and abs(ox1 - sx * x_split) < 1e-5)
+                    or (abs(oy0 - sy * y_split) < 1e-5 and abs(oy1 - sy * y_split) < 1e-5)
+                )
+                ot0, ot1 = _vid(ox0, oy0, hz), _vid(ox1, oy1, hz)
+                ob0, ob1 = _vid(ox0, oy0, -hz), _vid(ox1, oy1, -hz)
+                if is_seam:
+                    # Fan 4 smooth circular bore arc segments against the single shared outer seam edge (zero T-junctions!)
+                    a0 = math.atan2(by0 - cy, bx0 - cx)
+                    a1 = math.atan2(by1 - cy, bx1 - cx)
+                    da = a1 - a0
+                    while da <= -math.pi:
+                        da += 2.0 * math.pi
+                    while da > math.pi:
+                        da -= 2.0 * math.pi
+                    arc_steps = 4
+                    arc_pts = [
+                        (cx + hole_r * math.cos(a0 + da * s / arc_steps), cy + hole_r * math.sin(a0 + da * s / arc_steps))
+                        for s in range(arc_steps + 1)
+                    ]
+                    for s in range(arc_steps):
+                        ax0, ay0 = arc_pts[s]
+                        ax1, ay1 = arc_pts[s + 1]
+                        at0, at1 = _vid(ax0, ay0, hz), _vid(ax1, ay1, hz)
+                        ab0, ab1 = _vid(ax0, ay0, -hz), _vid(ax1, ay1, -hz)
+                        # Bore wall
+                        tris.extend([[at0, at1, ab1], [at0, ab1, ab0]])
+                        # Top/bottom triangles fanned from ot0 / ob0
+                        tris.append([ot0, at1, at0])
+                        tris.append([ob0, ab0, ab1])
+                    # Close wedge to ot1 / ob1
+                    at_end = _vid(arc_pts[-1][0], arc_pts[-1][1], hz)
+                    ab_end = _vid(arc_pts[-1][0], arc_pts[-1][1], -hz)
+                    tris.append([ot0, ot1, at_end])
+                    tris.append([ob0, ab_end, ob1])
+                else:
+                    bt0, bt1 = _vid(bx0, by0, hz), _vid(bx1, by1, hz)
+                    bb0, bb1 = _vid(bx0, by0, -hz), _vid(bx1, by1, -hz)
+                    tris.extend([[ot0, ot1, bt1], [ot0, bt1, bt0]])
+                    tris.extend([[ob0, bb1, ob1], [ob0, bb0, bb1]])
+                    tris.extend([[bt0, bt1, bb1], [bt0, bb1, bb0]])
+                    tris.extend([[ob0, ob1, ot1], [ob0, ot1, ot0]])
+
+    return verts, tris
+
+
 def _build_primitive_mesh(prim: dict[str, Any]) -> tuple[list[list[float]], list[list[int]]]:
     ptype = str(prim.get("type", "box")).lower()
     size = prim.get("size", [10.0, 10.0, 10.0])
@@ -2953,6 +3214,12 @@ def _build_primitive_mesh(prim: dict[str, Any]) -> tuple[list[list[float]], list
         verts, tris = _gen_pyramid(w, d, h)
     elif ptype == "sphere":
         verts, tris = _gen_sphere(w, d, h)
+    elif ptype == "chamfered_boss":
+        verts, tris = _gen_chamfered_boss(w, d, h)
+    elif ptype == "spur_gear":
+        verts, tris = _gen_spur_gear(w, d, h)
+    elif ptype == "mounting_plate":
+        verts, tris = _gen_mounting_plate(w, d, h)
     else:
         verts, tris = _gen_box(w, d, h)
 
@@ -3072,6 +3339,18 @@ def _voxelize_primitives(
                             inside = abs(lx) <= hx * t and abs(ly) <= hy * t
                     elif ptype == "hex_prism":
                         inside = abs(lz) <= hz and (lx / max(hx, 1e-6)) ** 2 + (ly / max(hy, 1e-6)) ** 2 <= 0.90
+                    elif ptype == "chamfered_boss":
+                        base_r = min(hx, hy)
+                        bore_r = max(0.3, min(2.05, 0.34 * base_r, 0.68 * 0.78 * base_r))
+                        r_xy = math.hypot(lx, ly)
+                        inside = abs(lz) <= hz and bore_r <= r_xy <= 0.90 * base_r
+                    elif ptype == "spur_gear":
+                        outer_r = min(hx, hy)
+                        bore_r = max(0.4, min(0.68 * 0.76 * outer_r, max(1.5, 0.18 * 2.0 * outer_r)))
+                        r_xy = math.hypot(lx, ly)
+                        inside = abs(lz) <= hz and bore_r <= r_xy <= 0.92 * outer_r
+                    elif ptype == "mounting_plate":
+                        inside = abs(lx) <= hx and abs(ly) <= hy and abs(lz) <= hz
                     else:
                         inside = abs(lx) <= hx and abs(ly) <= hy and abs(lz) <= hz
                     if inside:
@@ -3479,6 +3758,16 @@ def get_studio_templates() -> list[dict[str, Any]]:
         {"id": "tol_peg_block_r", "type": "box", "pos": [13.0, 0.0, 18.0], "size": [18.0, 18.0, 12.0], "rot": [0, 0, 0], "color": "#F58230", "name": "Snap Block B"},
     ]
 
+    # Template 5: cots_servo_mount ("Maker Gear & M3 Boss Mount") — 3 colors
+    cots_prims = [
+        {"id": "cots_plate", "type": "mounting_plate", "pos": [0.0, 0.0, 3.0], "size": [64.0, 42.0, 6.0], "rot": [0, 0, 0], "color": "#3A3F47", "name": "4-Hole Base Plate"},
+        {"id": "cots_hub_pad", "type": "cylinder", "pos": [0.0, 0.0, 12.0], "size": [10.4, 10.4, 12.0], "rot": [0, 0, 0], "color": "#F59E0B", "name": "Drive Shaft Hub"},
+        {"id": "cots_gear", "type": "spur_gear", "pos": [0.0, 0.0, 15.0], "size": [30.0, 30.0, 6.0], "rot": [0, 0, 0], "color": "#F59E0B", "name": "Spur Gear"},
+        {"id": "cots_gear_cap", "type": "cylinder", "pos": [0.0, 0.0, 20.0], "size": [14.0, 14.0, 4.0], "rot": [0, 0, 0], "color": "#10B981", "name": "Retaining Cap"},
+        {"id": "cots_boss_l", "type": "chamfered_boss", "pos": [-23.0, 0.0, 11.0], "size": [11.0, 11.0, 10.0], "rot": [0, 0, 0], "color": "#10B981", "name": "Left M3 Boss"},
+        {"id": "cots_boss_r", "type": "chamfered_boss", "pos": [23.0, 0.0, 11.0], "size": [11.0, 11.0, 10.0], "rot": [0, 0, 0], "color": "#10B981", "name": "Right M3 Boss"},
+    ]
+
     return [
         {
             "id": "modular_bot",
@@ -3510,6 +3799,14 @@ def get_studio_templates() -> list[dict[str, Any]]:
             "description": "Compact 2-color test plate with dual snap-fit mating blocks to dial in your printer's ideal clearance (0.15–0.25 mm).",
             "voxel_size_mm": 2.5,
             "primitives": tol_prims,
+            "voxels": [],
+        },
+        {
+            "id": "cots_servo_mount",
+            "name": "Maker Gear & M3 Boss Mount",
+            "description": "3-color mechanical flange mount combining a 4-hole mounting plate, dual M3 heat-set bosses, drive hub, involute-style spur gear, and retaining cap.",
+            "voxel_size_mm": 2.5,
+            "primitives": cots_prims,
             "voxels": [],
         },
     ]

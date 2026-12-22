@@ -283,13 +283,17 @@ class TestVoxelCAD(unittest.TestCase):
                     self.assertGreater(c["axis"][2], -0.5, f"male peg points down on {p['part_id']}: {c}")
 
     def test_all_8_primitive_types_manifold(self) -> None:
-        ptypes = ["box", "rounded_box", "cylinder", "tube", "cone", "sphere", "hex_prism", "pyramid"]
+        ptypes = [
+            "box", "rounded_box", "cylinder", "tube", "cone", "sphere",
+            "hex_prism", "pyramid", "chamfered_boss", "spur_gear", "mounting_plate",
+        ]
         for i, pt in enumerate(ptypes):
+            sz = [44.0, 32.0, 6.0] if pt == "mounting_plate" else ([28.0, 28.0, 6.0] if pt == "spur_gear" else ([12.0, 12.0, 12.0] if pt == "chamfered_boss" else [20.0, 16.0, 24.0]))
             prim = {
                 "id": f"p_{pt}",
                 "type": pt,
-                "pos": [i * 35.0, 0.0, 12.0],
-                "size": [20.0, 16.0, 24.0],
+                "pos": [i * 45.0, 0.0, sz[2] * 0.5],
+                "size": sz,
                 "rot": [15.0, -10.0, 25.0] if pt in ("box", "cone", "pyramid") else [0.0, 0.0, 0.0],
                 "color": "#00A8AF",
                 "name": pt,
@@ -297,6 +301,33 @@ class TestVoxelCAD(unittest.TestCase):
             scene = voxel_cad.build_studio_scene([prim], [], separate_by_color=False)
             self.assertEqual(len(scene["assembled_parts"]), 1)
             self._assert_part_manifold(scene["assembled_parts"][0], f"prim_{pt}")
+
+    def test_female_snap_teardrop_and_overhang_orientation(self) -> None:
+        base = voxel_cad._connector_polygon_2d("snap_peg", 2.0, 0.20, "female", is_mouth=False)
+        mouth = voxel_cad._connector_polygon_2d("snap_peg", 2.0, 0.20, "female", is_mouth=True)
+        # Top vertices (y > 0.8 * r) have teardrop bridge-sag relief compared to bottom vertices
+        top_r = max(math.hypot(x, y) for x, y in base if y > 0.0)
+        bot_r = min(math.hypot(x, y) for x, y in base if y < 0.0)
+        self.assertGreater(top_r, bot_r + 0.05)
+        # Mouth chamfer lead-in expands beyond inner shaft
+        mouth_bot_r = min(math.hypot(x, y) for x, y in mouth if y < 0.0)
+        self.assertGreater(mouth_bot_r, bot_r + 0.25)
+
+        # Upside-down chamfered boss (flared skirt at +Z) should flip onto wide skirt for zero overhang
+        verts, tris = voxel_cad._gen_chamfered_boss(14.0, 14.0, 16.0)
+        flipped_verts = [[x, -y, -z + 16.0] for x, y, z in verts]
+        part = voxel_cad._make_part_dict("inv_boss", "Inverted Boss", "Test", "#10B981", flipped_verts, tris)
+        bed = voxel_cad.orient_and_pack_parts_for_bed([part])
+        self.assertAlmostEqual(_min_z(bed[0]), 0.0, places=4)
+        # Wide base (z <= 0.5) should have larger XY span than top (z >= 15.5)
+        low_r = max(math.hypot(v[0] - bed[0]["bbox_mm"][0] * 0.5, v[1] - bed[0]["bbox_mm"][1] * 0.5) for v in bed[0]["vertices"] if v[2] < 0.5)
+        # Measure relative to bed center of this part
+        xs = [v[0] for v in bed[0]["vertices"]]
+        ys = [v[1] for v in bed[0]["vertices"]]
+        cx, cy = 0.5 * (min(xs) + max(xs)), 0.5 * (min(ys) + max(ys))
+        low_r = max(math.hypot(v[0] - cx, v[1] - cy) for v in bed[0]["vertices"] if v[2] < 0.5)
+        high_r = max(math.hypot(v[0] - cx, v[1] - cy) for v in bed[0]["vertices"] if v[2] > 15.5)
+        self.assertGreater(low_r, high_r)
 
     def test_touching_primitives_dovetail_and_voxel_fusion(self) -> None:
         prims = [
@@ -320,8 +351,8 @@ class TestVoxelCAD(unittest.TestCase):
 
     def test_all_4_studio_templates(self) -> None:
         templates = voxel_cad.get_studio_templates()
-        self.assertEqual(len(templates), 4)
-        expected_ids = {"modular_bot", "desk_organizer", "emblem_badge", "tolerance_tester"}
+        self.assertEqual(len(templates), 5)
+        expected_ids = {"modular_bot", "desk_organizer", "emblem_badge", "tolerance_tester", "cots_servo_mount"}
         self.assertEqual({t["id"] for t in templates}, expected_ids)
 
         for tpl in templates:

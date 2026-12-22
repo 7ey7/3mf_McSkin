@@ -11,6 +11,7 @@ import io
 import json
 import math
 import re
+import struct
 import zipfile
 from collections import defaultdict
 from typing import Any
@@ -31,6 +32,14 @@ PLA_DENSITY_G_PER_CM3 = 1.24
 EFFECTIVE_PLA_FILL_RATIO = 0.35
 DEGENERATE_AREA_EPS = 1e-12
 DEFAULT_COLOR = "#CCCCCC"
+
+FDM_MATERIAL_PROFILES: dict[str, dict[str, float]] = {
+    "PLA": {"density_g_cm3": 1.24, "recommended_clearance_mm": 0.20, "max_overhang_deg": 45.0},
+    "PETG": {"density_g_cm3": 1.27, "recommended_clearance_mm": 0.23, "max_overhang_deg": 40.0},
+    "ABS": {"density_g_cm3": 1.04, "recommended_clearance_mm": 0.22, "max_overhang_deg": 42.0},
+    "ASA": {"density_g_cm3": 1.07, "recommended_clearance_mm": 0.22, "max_overhang_deg": 42.0},
+    "TPU": {"density_g_cm3": 1.21, "recommended_clearance_mm": 0.14, "max_overhang_deg": 40.0},
+}
 
 _CONTENT_TYPES_XML = (
     '<?xml version="1.0" encoding="UTF-8"?>\n'
@@ -957,3 +966,223 @@ def parse_and_verify_3mf(data: bytes) -> dict[str, Any]:
         "objects": objects,
         "errors": errors,
     }
+
+
+def analyze_fdm_dfm(
+    print_bed_parts: list[dict[str, Any]],
+    nozzle_mm: float = 0.4,
+    layer_height_mm: float = 0.2,
+    material: str = "PLA",
+) -> dict[str, Any]:
+    """Run GemCAD-style FDM Additive DFM checks on bed-oriented parts."""
+    mat_raw = material.strip().upper() if isinstance(material, str) else "PLA"
+    mat_key = mat_raw if mat_raw in FDM_MATERIAL_PROFILES else "PLA"
+    profile = FDM_MATERIAL_PROFILES[mat_key]
+
+    try:
+        nozzle_val = float(nozzle_mm)
+        if not math.isfinite(nozzle_val):
+            nozzle_val = 0.4
+    except (TypeError, ValueError):
+        nozzle_val = 0.4
+    nozzle_clamped = min(1.2, max(0.15, nozzle_val))
+
+    try:
+        layer_val = float(layer_height_mm)
+        if not math.isfinite(layer_val):
+            layer_val = 0.2
+    except (TypeError, ValueError):
+        layer_val = 0.2
+    layer_clamped = min(0.6, max(0.05, layer_val))
+
+    min_wall_target_mm = round(3.0 * nozzle_clamped, 2)
+    max_overhang_deg = float(profile["max_overhang_deg"])
+    overhang_nz_limit = -math.cos(math.radians(max_overhang_deg))
+    overhang_z_exempt = max(0.45, 2.0 * layer_clamped)
+
+    total_parts = len(print_bed_parts)
+    support_free_parts = 0
+    overhang_warning_count = 0
+    thin_feature_count = 0
+    brim_recommended_count = 0
+    max_overhang_pct = 0.0
+    min_bed_contact_mm2 = float("inf")
+    warnings: list[str] = []
+
+    for idx, part in enumerate(print_bed_parts):
+        part_name = str(part.get("name") or part.get("part_id") or f"Part {idx + 1}")
+        raw_verts = part.get("vertices") or []
+        raw_tris = part.get("triangles") or []
+
+        if len(raw_verts) == 0 or len(raw_tris) == 0:
+            bed_contact_area_mm2 = 0.0
+            unsupported_overhang_area_mm2 = 0.0
+            overhang_fraction = 0.0
+            min_xy_mm = 0.0
+            volume_mm3 = 0.0
+        else:
+            verts = np.asarray(raw_verts, dtype=np.float64)
+            tris = np.asarray(raw_tris, dtype=np.int64)
+            v0 = verts[tris[:, 0]]
+            v1 = verts[tris[:, 1]]
+            v2 = verts[tris[:, 2]]
+            cross = np.cross(v1 - v0, v2 - v0)
+            dbl_areas = np.linalg.norm(cross, axis=1)
+            areas = 0.5 * dbl_areas
+            valid_mask = dbl_areas > DEGENERATE_AREA_EPS
+
+            nz = np.zeros(tris.shape[0], dtype=np.float64)
+            nz[valid_mask] = cross[valid_mask, 2] / dbl_areas[valid_mask]
+
+            min_z = float(verts[:, 2].min())
+            bbox_size = verts.max(axis=0) - verts.min(axis=0)
+            min_xy_mm = min(float(bbox_size[0]), float(bbox_size[1]))
+
+            max_tri_z = np.maximum.reduce([v0[:, 2], v1[:, 2], v2[:, 2]])
+            centroid_z = (v0[:, 2] + v1[:, 2] + v2[:, 2]) / 3.0
+
+            bed_mask = valid_mask & (nz < -0.95) & (max_tri_z <= min_z + 0.15)
+            bed_contact_area_mm2 = float(areas[bed_mask].sum())
+
+            overhang_mask = (
+                valid_mask
+                & (nz < overhang_nz_limit)
+                & (centroid_z > min_z + overhang_z_exempt)
+            )
+            unsupported_overhang_area_mm2 = float(areas[overhang_mask].sum())
+
+            total_area_mm2 = float(areas[valid_mask].sum())
+            overhang_fraction = unsupported_overhang_area_mm2 / max(total_area_mm2, 1e-6)
+            volume_mm3 = abs(float(np.sum(np.einsum("ij,ij->i", v0, np.cross(v1, v2)))) / 6.0)
+
+        max_overhang_pct = max(max_overhang_pct, overhang_fraction * 100.0)
+        min_bed_contact_mm2 = min(min_bed_contact_mm2, bed_contact_area_mm2)
+
+        if overhang_fraction > 0.05 and unsupported_overhang_area_mm2 > 8.0:
+            overhang_warning_count += 1
+            if len(warnings) < 15:
+                warnings.append(
+                    f"{part_name}: {overhang_fraction * 100.0:.1f}% unsupported overhang "
+                    f"({unsupported_overhang_area_mm2:.1f} mm² > {max_overhang_deg:g}° limit)"
+                )
+        else:
+            support_free_parts += 1
+
+        if min_xy_mm < min_wall_target_mm - 1e-3:
+            thin_feature_count += 1
+            if len(warnings) < 15:
+                warnings.append(
+                    f"{part_name}: thin feature {min_xy_mm:.2f} mm < "
+                    f"{min_wall_target_mm:.2f} mm (3x {nozzle_clamped:g} mm nozzle)"
+                )
+
+        if bed_contact_area_mm2 < 12.0 and volume_mm3 > 80.0:
+            brim_recommended_count += 1
+            if len(warnings) < 15:
+                warnings.append(
+                    f"{part_name}: low bed contact ({bed_contact_area_mm2:.1f} mm²); "
+                    "brim recommended"
+                )
+
+    if total_parts == 0:
+        support_free_pct = 100.0
+        min_bed_contact_out = 0.0
+    else:
+        support_free_pct = round((support_free_parts / total_parts) * 100.0, 1)
+        min_bed_contact_out = round(min_bed_contact_mm2, 2)
+
+    if overhang_warning_count > 0:
+        dfm_status = "warning"
+    elif thin_feature_count > 0 or brim_recommended_count > 0:
+        dfm_status = "advisory"
+    else:
+        dfm_status = "pass"
+
+    return {
+        "material": mat_key,
+        "density_g_cm3": float(profile["density_g_cm3"]),
+        "nozzle_mm": float(round(nozzle_clamped, 4)),
+        "layer_height_mm": float(round(layer_clamped, 4)),
+        "min_wall_target_mm": float(min_wall_target_mm),
+        "recommended_clearance_mm": float(profile["recommended_clearance_mm"]),
+        "max_overhang_limit_deg": float(max_overhang_deg),
+        "total_parts": int(total_parts),
+        "support_free_parts": int(support_free_parts),
+        "support_free_pct": float(support_free_pct),
+        "max_overhang_pct": float(round(max_overhang_pct, 2)),
+        "min_bed_contact_mm2": float(min_bed_contact_out),
+        "overhang_warning_count": int(overhang_warning_count),
+        "thin_feature_count": int(thin_feature_count),
+        "brim_recommended_count": int(brim_recommended_count),
+        "dfm_status": dfm_status,
+        "warnings": warnings[:15],
+    }
+
+
+def export_stl_bytes(
+    parts: list[dict[str, Any]],
+    title: str = "PrintForge Model",
+) -> bytes:
+    """Export MeshData parts as a binary little-endian STL shifted to Z=0."""
+    if not parts:
+        raise ValueError("Cannot export empty parts list to STL")
+
+    cleaned_parts: list[tuple[np.ndarray, np.ndarray]] = []
+    min_z = float("inf")
+
+    for p_idx, part in enumerate(parts):
+        part_name = str(part.get("name") or part.get("part_id") or f"Part {p_idx + 1}")
+        clean_verts, clean_tris = repair_and_clean_mesh(
+            part.get("vertices") or [],
+            part.get("triangles") or [],
+        )
+        if not clean_verts or not clean_tris:
+            raise ValueError(f"Part {part_name!r} has no valid triangles after mesh repair")
+        v_arr = np.asarray(clean_verts, dtype=np.float64)
+        t_arr = np.asarray(clean_tris, dtype=np.int64)
+        part_min_z = float(v_arr[:, 2].min())
+        if part_min_z < min_z:
+            min_z = part_min_z
+        cleaned_parts.append((v_arr, t_arr))
+
+    total_tris = sum(int(t_arr.shape[0]) for _, t_arr in cleaned_parts)
+
+    header_str = f"PrintForge STL - {str(title).strip()}"
+    header_bytes = header_str.encode("ascii", errors="replace")[:80].ljust(80, b"\x00")
+
+    buf = io.BytesIO()
+    buf.write(header_bytes)
+    buf.write(struct.pack("<I", total_tris))
+
+    pack_tri = struct.Struct("<12fH").pack
+    for v_arr, t_arr in cleaned_parts:
+        shifted = v_arr.copy()
+        shifted[:, 2] -= min_z
+        v0s = shifted[t_arr[:, 0]]
+        v1s = shifted[t_arr[:, 1]]
+        v2s = shifted[t_arr[:, 2]]
+        crosses = np.cross(v1s - v0s, v2s - v0s)
+        norms = np.linalg.norm(crosses, axis=1)
+
+        for i in range(t_arr.shape[0]):
+            n_len = float(norms[i])
+            if n_len > 0.0:
+                nx = float(crosses[i, 0] / n_len)
+                ny = float(crosses[i, 1] / n_len)
+                nz = float(crosses[i, 2] / n_len)
+            else:
+                nx = ny = nz = 0.0
+            v0 = v0s[i]
+            v1 = v1s[i]
+            v2 = v2s[i]
+            buf.write(
+                pack_tri(
+                    nx, ny, nz,
+                    float(v0[0]), float(v0[1]), float(v0[2]),
+                    float(v1[0]), float(v1[1]), float(v1[2]),
+                    float(v2[0]), float(v2[1]), float(v2[2]),
+                    0,
+                )
+            )
+
+    return buf.getvalue()

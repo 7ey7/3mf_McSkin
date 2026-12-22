@@ -20,15 +20,26 @@ const CONNECTOR_LABELS = {
   planar_peg: "Planar Snap-Pegs",
 };
 
+const FDM_RECOMMENDED_CLEARANCE = {
+  PLA: 0.20,
+  PETG: 0.23,
+  ABS: 0.22,
+  ASA: 0.22,
+  TPU: 0.14,
+};
+
 const SHAPE_DEFAULTS = {
-  box:         { name: "Box",         size: [20, 20, 20], color: "#06B6D4" },
-  rounded_box: { name: "Rounded Box", size: [24, 24, 16], color: "#3B82F6" },
-  cylinder:    { name: "Cylinder",    size: [18, 18, 24], color: "#10B981" },
-  tube:        { name: "Tube",        size: [22, 22, 20], color: "#6366F1" },
-  cone:        { name: "Cone",        size: [20, 20, 24], color: "#F59E0B" },
-  sphere:      { name: "Sphere",      size: [20, 20, 20], color: "#EC4899" },
-  hex_prism:   { name: "Hex Prism",   size: [20, 20, 18], color: "#8B5CF6" },
-  pyramid:     { name: "Pyramid",     size: [22, 22, 22], color: "#EF4444" },
+  box:            { name: "Box",         size: [20, 20, 20], color: "#06B6D4" },
+  rounded_box:    { name: "Rounded Box", size: [24, 24, 16], color: "#3B82F6" },
+  cylinder:       { name: "Cylinder",    size: [18, 18, 24], color: "#10B981" },
+  tube:           { name: "Tube",        size: [22, 22, 20], color: "#6366F1" },
+  cone:           { name: "Cone",        size: [20, 20, 24], color: "#F59E0B" },
+  sphere:         { name: "Sphere",      size: [20, 20, 20], color: "#EC4899" },
+  hex_prism:      { name: "Hex Prism",   size: [20, 20, 18], color: "#8B5CF6" },
+  pyramid:        { name: "Pyramid",     size: [22, 22, 22], color: "#EF4444" },
+  chamfered_boss: { name: "M3 Boss",     size: [10, 10, 12], color: "#10B981" },
+  spur_gear:      { name: "Spur Gear",   size: [28, 28, 6],  color: "#F59E0B" },
+  mounting_plate: { name: "Mount Plate", size: [44, 32, 4],  color: "#3B82F6" },
 };
 
 const UV_REGIONS = [
@@ -67,6 +78,8 @@ const state = {
   hiddenColors: new Set(),
   collapsedColors: new Set(),
   soloPartId: null,
+  dfmMaterial: "PLA",
+  dfmNozzleMm: 0.4,
 
   // Minecraft options
   mc: {
@@ -563,6 +576,8 @@ function buildMinecraftPayload(forceAutoSlim = false) {
     connector_type: mc.connectorType,
     bed_size_mm: [...state.bedSizeMm],
     slim_arms: slimArms,
+    material: state.dfmMaterial,
+    nozzle_mm: state.dfmNozzleMm,
   };
   const payload = { options };
   if (mc.loadedUsername) {
@@ -589,6 +604,8 @@ function buildStudioPayload() {
     connector_type: st.connectorType,
     bed_size_mm: [...state.bedSizeMm],
     voxel_fusion: st.voxelFusion,
+    material: state.dfmMaterial,
+    nozzle_mm: state.dfmNozzleMm,
   };
 }
 
@@ -687,7 +704,9 @@ async function exportFile(exportMode) {
     ? "Multi-Color .3mf"
     : exportMode === "separated"
       ? "Glue-Free Parts .3mf"
-      : "Per-Color .zip Pack";
+      : exportMode === "stl"
+        ? "Binary .STL"
+        : "Per-Color .zip Pack";
   setLoading(true, `Exporting ${modeLabel}...`);
 
   try {
@@ -717,9 +736,11 @@ async function exportFile(exportMode) {
       filename = result.filename
         || (exportMode === "color_pack_zip"
           ? "printforge_color_pack.zip"
-          : exportMode === "separated"
-            ? "printforge_snapfit_parts.3mf"
-            : "printforge_assembled.3mf");
+          : exportMode === "stl"
+            ? "printforge_cad_parts.stl"
+            : exportMode === "separated"
+              ? "printforge_snapfit_parts.3mf"
+              : "printforge_assembled.3mf");
     } else {
       const resp = await fetch(apiUrl("api/export/3mf"), {
         method: "POST",
@@ -1316,6 +1337,12 @@ function renderInspector() {
   const volEl = $("#metric-volume");
   const wtEstEl = $("#metric-weight-est");
   const wtSolidEl = $("#metric-weight-solid");
+  const wtEstLbl = $("#metric-weight-est-label");
+  const wtSolidLbl = $("#metric-weight-solid-label");
+  const dfmPill = $("#dfm-status-pill");
+  const dfmSupportEl = $("#dfm-support-free");
+  const dfmWallEl = $("#dfm-min-wall");
+  const dfmWarnEl = $("#dfm-warnings");
   const connTotalEl = $("#metric-connector-total");
   const connListEl = $("#connector-breakdown");
 
@@ -1327,6 +1354,12 @@ function renderInspector() {
     volEl.textContent = "—";
     wtEstEl.textContent = "—";
     wtSolidEl.textContent = "—";
+    if (wtEstLbl) wtEstLbl.textContent = `Est. ${state.dfmMaterial} (35%)`;
+    if (wtSolidLbl) wtSolidLbl.textContent = `Solid ${state.dfmMaterial}`;
+    if (dfmPill) { dfmPill.className = "dfm-pill dfm-pending"; dfmPill.textContent = "—"; }
+    if (dfmSupportEl) dfmSupportEl.textContent = "—";
+    if (dfmWallEl) dfmWallEl.textContent = "—";
+    if (dfmWarnEl) { dfmWarnEl.innerHTML = ""; dfmWarnEl.classList.add("hidden"); }
     connTotalEl.textContent = "0";
     connListEl.innerHTML = '<div class="muted-note">No connectors generated yet.</div>';
     renderPartsTree();
@@ -1342,12 +1375,37 @@ function renderInspector() {
     badgeText.textContent = `Check Mesh (${pr.boundary_edges} boundary, ${pr.non_manifold_edges} non-manifold)`;
   }
 
+  const mat = pr.material || state.dfmMaterial || "PLA";
   const [bw, bd, bh] = pr.bbox_mm || [0, 0, 0];
   bboxEl.textContent = `${bw.toFixed(1)} × ${bd.toFixed(1)} × ${bh.toFixed(1)} mm`;
   partsEl.textContent = `${pr.part_count} (${pr.color_count} colors)`;
   volEl.textContent = `${(pr.total_volume_cm3 || 0).toFixed(1)} cm³`;
+  if (wtEstLbl) wtEstLbl.textContent = `Est. ${mat} (35%)`;
+  if (wtSolidLbl) wtSolidLbl.textContent = `Solid ${mat}`;
   wtEstEl.textContent = `${(pr.estimated_weight_g || 0).toFixed(1)} g`;
   wtSolidEl.textContent = `${(pr.solid_weight_g || 0).toFixed(1)} g`;
+
+  // Additive DFM Check
+  const dfm = pr.dfm;
+  if (dfm && dfmPill && dfmSupportEl && dfmWallEl && dfmWarnEl) {
+    const status = String(dfm.dfm_status || "pass").toLowerCase();
+    dfmPill.className = `dfm-pill dfm-${status === "warning" ? "warning" : status === "advisory" ? "advisory" : "pass"}`;
+    dfmPill.textContent = status === "warning" ? "Warning" : status === "advisory" ? "Advisory" : "DFM Pass";
+    dfmSupportEl.textContent = `${dfm.support_free_parts}/${dfm.total_parts} (${dfm.support_free_pct}%)`;
+    dfmWallEl.textContent = `≥ ${Number(dfm.min_wall_target_mm).toFixed(2)} mm (3× nozzle)`;
+    const warnings = Array.isArray(dfm.warnings) ? dfm.warnings : [];
+    dfmWarnEl.innerHTML = "";
+    if (warnings.length > 0) {
+      for (const msg of warnings.slice(0, 8)) {
+        const li = document.createElement("li");
+        li.textContent = msg;
+        dfmWarnEl.appendChild(li);
+      }
+      dfmWarnEl.classList.remove("hidden");
+    } else {
+      dfmWarnEl.classList.add("hidden");
+    }
+  }
 
   // Connectors breakdown
   const counts = (pr.connector_pairs_by_type && Object.keys(pr.connector_pairs_by_type).length > 0)
@@ -1950,6 +2008,34 @@ function bindEvents() {
   $("#studio-clearance").addEventListener("change", (e) => syncStClearance(e.target.value));
   for (const pill of $$("[data-st-clearance]")) {
     pill.addEventListener("click", () => syncStClearance(pill.getAttribute("data-st-clearance")));
+  }
+
+  // ---- DFM Material & Nozzle controls ----
+  const matSelect = $("#dfm-material-select");
+  if (matSelect) {
+    matSelect.addEventListener("change", (e) => {
+      state.dfmMaterial = String(e.target.value || "PLA").toUpperCase();
+      scheduleRegenerate(80);
+    });
+  }
+  const nozzleSelect = $("#dfm-nozzle-select");
+  if (nozzleSelect) {
+    nozzleSelect.addEventListener("change", (e) => {
+      state.dfmNozzleMm = Number(e.target.value) || 0.4;
+      scheduleRegenerate(80);
+    });
+  }
+  const autoFitBtn = $("#apply-dfm-clearance-btn");
+  if (autoFitBtn) {
+    autoFitBtn.addEventListener("click", () => {
+      const rec = FDM_RECOMMENDED_CLEARANCE[state.dfmMaterial] ?? 0.20;
+      if (state.mode === "minecraft") {
+        syncMcClearance(rec);
+      } else {
+        syncStClearance(rec);
+      }
+      showToast(`Applied ${state.dfmMaterial} clearance: ${rec.toFixed(2)} mm`, "success", 2200);
+    });
   }
 }
 

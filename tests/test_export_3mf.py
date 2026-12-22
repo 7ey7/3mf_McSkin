@@ -4,15 +4,20 @@ from __future__ import annotations
 
 import io
 import json
+import math
+import struct
 import unittest
 import zipfile
 from xml.etree import ElementTree as ET
 
 from backend.export_3mf import (
     CORE_NS,
+    FDM_MATERIAL_PROFILES,
     MATERIAL_NS,
+    analyze_fdm_dfm,
     export_3mf_bytes,
     export_color_pack_zip,
+    export_stl_bytes,
     parse_and_verify_3mf,
     repair_and_clean_mesh,
     validate_mesh_manifold,
@@ -341,6 +346,124 @@ class TestExportAndVerify3MF(unittest.TestCase):
         bad_report = parse_and_verify_3mf(buf.getvalue())
         self.assertFalse(bad_report["valid"])
         self.assertGreaterEqual(len(bad_report["errors"]), 3)
+
+
+class TestFDMDFMAndSTL(unittest.TestCase):
+    def test_material_profiles_defined(self) -> None:
+        self.assertEqual(set(FDM_MATERIAL_PROFILES.keys()), {"PLA", "PETG", "ABS", "ASA", "TPU"})
+        self.assertAlmostEqual(FDM_MATERIAL_PROFILES["PLA"]["density_g_cm3"], 1.24)
+        self.assertAlmostEqual(FDM_MATERIAL_PROFILES["PETG"]["recommended_clearance_mm"], 0.23)
+        self.assertAlmostEqual(FDM_MATERIAL_PROFILES["ABS"]["max_overhang_deg"], 42.0)
+        self.assertAlmostEqual(FDM_MATERIAL_PROFILES["ASA"]["density_g_cm3"], 1.07)
+        self.assertAlmostEqual(FDM_MATERIAL_PROFILES["TPU"]["recommended_clearance_mm"], 0.14)
+
+    def test_dfm_support_free_cube(self) -> None:
+        cube = make_part("c1", "Cube", "#00A8AF", "Cyan", 0.0, 0.0, 0.0, 20.0, 20.0, 20.0)
+        dfm = analyze_fdm_dfm([cube], nozzle_mm=0.4, layer_height_mm=0.2, material="PLA")
+        self.assertEqual(dfm["material"], "PLA")
+        self.assertAlmostEqual(dfm["min_wall_target_mm"], 1.20)
+        self.assertEqual(dfm["total_parts"], 1)
+        self.assertEqual(dfm["support_free_parts"], 1)
+        self.assertAlmostEqual(dfm["support_free_pct"], 100.0)
+        self.assertEqual(dfm["overhang_warning_count"], 0)
+        self.assertEqual(dfm["thin_feature_count"], 0)
+        self.assertEqual(dfm["brim_recommended_count"], 0)
+        self.assertAlmostEqual(dfm["min_bed_contact_mm2"], 400.0, places=3)
+        self.assertEqual(dfm["dfm_status"], "pass")
+        self.assertEqual(dfm["warnings"], [])
+
+    def test_dfm_detects_severe_t_overhang(self) -> None:
+        # Stem sitting on Z=0 plus wide overhanging cap at Z=10..15 -> huge downward overhang.
+        stem_v, stem_t = make_box(-2.0, -2.0, 0.0, 4.0, 4.0, 10.0)
+        cap_v, cap_t = make_box(-10.0, -10.0, 10.0, 20.0, 20.0, 5.0)
+        offset = len(stem_v)
+        t_verts = stem_v + cap_v
+        t_tris = stem_t + [[a + offset, b + offset, c + offset] for a, b, c in cap_t]
+        t_part = {
+            "part_id": "t1",
+            "name": "T-Overhang",
+            "vertices": t_verts,
+            "triangles": t_tris,
+        }
+        dfm = analyze_fdm_dfm([t_part], nozzle_mm=0.4, layer_height_mm=0.2, material="petg")
+        self.assertEqual(dfm["material"], "PETG")
+        self.assertAlmostEqual(dfm["density_g_cm3"], 1.27)
+        self.assertAlmostEqual(dfm["recommended_clearance_mm"], 0.23)
+        self.assertAlmostEqual(dfm["max_overhang_limit_deg"], 40.0)
+        self.assertEqual(dfm["support_free_parts"], 0)
+        self.assertAlmostEqual(dfm["support_free_pct"], 0.0)
+        self.assertEqual(dfm["overhang_warning_count"], 1)
+        self.assertEqual(dfm["dfm_status"], "warning")
+        self.assertGreater(dfm["max_overhang_pct"], 5.0)
+        self.assertTrue(any("overhang" in w.lower() for w in dfm["warnings"]))
+
+    def test_dfm_thin_wall_and_brim_advisory(self) -> None:
+        # Thin tall fin: 0.8 mm wide (< 1.20 mm for 0.4 mm nozzle), bed contact 8 mm^2 (< 12),
+        # volume = 0.8 * 10 * 15 = 120 mm^3 (> 80).
+        fin = make_part("f1", "ThinFin", "#FFFFFF", "White", 0.0, 0.0, 0.0, 0.8, 10.0, 15.0)
+        dfm = analyze_fdm_dfm([fin], nozzle_mm=0.4, layer_height_mm=0.2, material="ABS")
+        self.assertEqual(dfm["material"], "ABS")
+        self.assertEqual(dfm["thin_feature_count"], 1)
+        self.assertEqual(dfm["brim_recommended_count"], 1)
+        self.assertEqual(dfm["overhang_warning_count"], 0)
+        self.assertEqual(dfm["dfm_status"], "advisory")
+        self.assertTrue(any("thin feature" in w.lower() for w in dfm["warnings"]))
+        self.assertTrue(any("brim" in w.lower() for w in dfm["warnings"]))
+
+    def test_dfm_clamping_and_material_fallback(self) -> None:
+        cube = make_part("c1", "Cube", "#FFFFFF", "White", 0.0, 0.0, 0.0, 10.0, 10.0, 10.0)
+        dfm = analyze_fdm_dfm([cube], nozzle_mm=5.0, layer_height_mm=0.01, material="UNKNOWN")
+        self.assertEqual(dfm["material"], "PLA")
+        self.assertAlmostEqual(dfm["nozzle_mm"], 1.2)
+        self.assertAlmostEqual(dfm["layer_height_mm"], 0.05)
+        self.assertAlmostEqual(dfm["min_wall_target_mm"], 3.6)
+
+    def test_export_stl_bytes_binary_layout_normals_and_z_zero(self) -> None:
+        p1 = make_part("p1", "Box1", "#FF0000", "Red", 0.0, 0.0, 5.0, 10.0, 10.0, 10.0)
+        p2 = make_part("p2", "Box2", "#00FF00", "Green", 20.0, 0.0, 9.0, 8.0, 8.0, 8.0)
+        # Flip p2 winding so repair_and_clean_mesh flips it outward before STL packing.
+        p2["triangles"] = [[a, c, b] for a, b, c in p2["triangles"]]
+
+        stl = export_stl_bytes([p1, p2], title="Test Assembly")
+        expected_tris = 24
+        self.assertEqual(len(stl), 84 + 50 * expected_tris)
+
+        header = stl[:80]
+        self.assertIn(b"Test Assembly", header)
+        (n_tris,) = struct.unpack_from("<I", stl, 80)
+        self.assertEqual(n_tris, expected_tris)
+
+        min_z = float("inf")
+        signed_vol = 0.0
+        for i in range(n_tris):
+            vals = struct.unpack_from("<12fH", stl, 84 + i * 50)
+            nx, ny, nz = vals[0], vals[1], vals[2]
+            v0, v1, v2 = vals[3:6], vals[6:9], vals[9:12]
+            attr = vals[12]
+            self.assertEqual(attr, 0)
+            # Unit normal length check.
+            n_len = math.sqrt(nx * nx + ny * ny + nz * nz)
+            self.assertAlmostEqual(n_len, 1.0, places=5)
+            # Normal agrees with triangle winding cross product.
+            e1 = (v1[0] - v0[0], v1[1] - v0[1], v1[2] - v0[2])
+            e2 = (v2[0] - v0[0], v2[1] - v0[1], v2[2] - v0[2])
+            cx = e1[1] * e2[2] - e1[2] * e2[1]
+            cy = e1[2] * e2[0] - e1[0] * e2[2]
+            cz = e1[0] * e2[1] - e1[1] * e2[0]
+            self.assertGreater(nx * cx + ny * cy + nz * cz, 0.0)
+            min_z = min(min_z, v0[2], v1[2], v2[2])
+            signed_vol += (
+                v0[0] * (v1[1] * v2[2] - v1[2] * v2[1])
+                + v0[1] * (v1[2] * v2[0] - v1[0] * v2[2])
+                + v0[2] * (v1[0] * v2[1] - v1[1] * v2[0])
+            ) / 6.0
+
+        self.assertAlmostEqual(min_z, 0.0, places=5)
+        self.assertAlmostEqual(signed_vol, 1000.0 + 512.0, places=2)
+
+    def test_export_stl_bytes_empty_raises(self) -> None:
+        with self.assertRaises(ValueError):
+            export_stl_bytes([])
 
 
 if __name__ == "__main__":

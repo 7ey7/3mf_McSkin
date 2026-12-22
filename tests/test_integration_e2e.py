@@ -23,6 +23,7 @@ import json
 import os
 import re
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -94,6 +95,7 @@ STUDIO_TEMPLATES = (
     "desk_organizer",
     "emblem_badge",
     "tolerance_tester",
+    "cots_servo_mount",
 )
 
 CONNECTOR_TYPES = ("auto", "snap_peg", "dovetail")
@@ -602,6 +604,53 @@ class TestStudioIntegration(unittest.TestCase, TestIntegrationHelpersMixin):
             expect_min_colors=2,
         )
 
+    def test_all_11_primitives_manifold_and_packed(self) -> None:
+        shapes = [
+            ("box", [14, 14, 14], "#EF4444"),
+            ("rounded_box", [14, 14, 14], "#F97316"),
+            ("cylinder", [12, 12, 16], "#EAB308"),
+            ("tube", [14, 14, 16], "#84CC16"),
+            ("cone", [14, 14, 18], "#22C55E"),
+            ("sphere", [14, 14, 14], "#14B8A6"),
+            ("hex_prism", [14, 14, 16], "#06B6D4"),
+            ("pyramid", [14, 14, 16], "#3B82F6"),
+            ("chamfered_boss", [10, 10, 12], "#10B981"),
+            ("spur_gear", [28, 28, 6], "#F59E0B"),
+            ("mounting_plate", [44, 32, 4], "#6366F1"),
+        ]
+        primitives = [
+            {
+                "id": f"p_{i}_{stype}",
+                "type": stype,
+                "pos": [float(i * 55), 0.0, float(size[2]) / 2.0],
+                "size": [float(c) for c in size],
+                "rot": [0.0, 0.0, 0.0],
+                "color": color,
+                "name": stype,
+            }
+            for i, (stype, size, color) in enumerate(shapes)
+        ]
+        scene = build_studio_scene(
+            primitives=primitives,
+            voxels=[],
+            voxel_size_mm=2.5,
+            separate_by_color=True,
+            clearance_mm=0.20,
+            connector_type="auto",
+        )
+        self.assertEqual(len(scene["assembled_parts"]), 11)
+        self.assert_valid_print_bed(scene["print_bed_parts"], label="all_11_primitives")
+        self.assert_valid_3mf(
+            export_3mf_bytes(scene["assembled_parts"], mode="assembled", title="All11"),
+            label="all_11_primitives:assembled",
+            expect_min_colors=11,
+        )
+        self.assert_valid_3mf(
+            export_3mf_bytes(scene["print_bed_parts"], mode="separated", title="All11"),
+            label="all_11_primitives:separated",
+            expect_min_colors=11,
+        )
+
 
 class TestLiveHttpServer(unittest.TestCase, TestIntegrationHelpersMixin):
     """Spawns server.py on a free localhost port and exercises every HTTP endpoint."""
@@ -611,6 +660,7 @@ class TestLiveHttpServer(unittest.TestCase, TestIntegrationHelpersMixin):
 
     @classmethod
     def setUpClass(cls) -> None:
+        cls._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         port = _find_free_port()
         cls.base_url = f"http://127.0.0.1:{port}"
         cls.proc = subprocess.Popen(
@@ -627,7 +677,7 @@ class TestLiveHttpServer(unittest.TestCase, TestIntegrationHelpersMixin):
                 out, err = cls.proc.communicate()
                 raise RuntimeError(f"server.py exited early ({cls.proc.returncode}):\nSTDOUT:\n{out}\nSTDERR:\n{err}")
             try:
-                with urllib.request.urlopen(f"{cls.base_url}/api/health", timeout=1.0) as resp:
+                with cls._opener.open(f"{cls.base_url}/api/health", timeout=1.0) as resp:
                     if resp.status == 200:
                         return
             except Exception as exc:  # pragma: no cover - startup poll
@@ -658,7 +708,7 @@ class TestLiveHttpServer(unittest.TestCase, TestIntegrationHelpersMixin):
         cls._stop_server()
 
     def _get(self, path: str) -> tuple[int, Any, bytes]:
-        with urllib.request.urlopen(f"{self.base_url}{path}", timeout=30.0) as resp:
+        with self._opener.open(f"{self.base_url}{path}", timeout=30.0) as resp:
             return resp.status, resp.headers, resp.read()
 
     def _post_json(self, path: str, payload: dict[str, Any]) -> tuple[int, Any, bytes]:
@@ -669,7 +719,7 @@ class TestLiveHttpServer(unittest.TestCase, TestIntegrationHelpersMixin):
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=60.0) as resp:
+        with self._opener.open(req, timeout=60.0) as resp:
             return resp.status, resp.headers, resp.read()
 
     def test_static_routes_and_mime_headers(self) -> None:
@@ -912,6 +962,50 @@ class TestLiveHttpServer(unittest.TestCase, TestIntegrationHelpersMixin):
                 else:
                     self.assert_valid_3mf(blob, label=f"http:studio:{mode}")
 
+    def test_studio_dfm_profile_and_stl_export(self) -> None:
+        tpl = next(t for t in get_studio_templates() if t["id"] == "cots_servo_mount")
+        req_body = {
+            "primitives": tpl["primitives"],
+            "voxels": tpl["voxels"],
+            "voxel_size_mm": tpl.get("voxel_size_mm", 2.5),
+            "separate_by_color": True,
+            "clearance_mm": 0.23,
+            "connector_type": "auto",
+            "bed_size_mm": [220.0, 220.0],
+            "material": "PETG",
+            "nozzle_mm": 0.6,
+        }
+        status, _, body = self._post_json("/api/studio/generate", req_body)
+        self.assertEqual(status, 200)
+        payload = json.loads(body.decode("utf-8"))
+        self.assert_valid_print_bed(payload["print_bed_parts"], label="http:cots_servo_mount")
+        printability = payload["printability"]
+        self.assertEqual(printability.get("material"), "PETG")
+        self.assertAlmostEqual(printability.get("nozzle_mm", 0.0), 0.6, places=3)
+        dfm = printability.get("dfm")
+        self.assertIsInstance(dfm, dict, f"Missing printability.dfm: {printability}")
+        self.assertEqual(dfm["material"], "PETG")
+        self.assertAlmostEqual(dfm["density_g_cm3"], 1.27, places=3)
+        self.assertAlmostEqual(dfm["nozzle_mm"], 0.6, places=3)
+        self.assertAlmostEqual(dfm["min_wall_target_mm"], 1.8, places=2)
+        self.assertIn(dfm["dfm_status"], ("pass", "advisory", "warning"))
+
+        export_req = dict(req_body)
+        export_req["export_mode"] = "stl"
+        export_req["source"] = "studio"
+        export_req["title"] = "Servo Mount DFM"
+        st, headers, blob = self._post_json("/api/export/3mf", export_req)
+        self.assertEqual(st, 200)
+        ctype = (headers.get("Content-Type") or "").lower()
+        cdisp = (headers.get("Content-Disposition") or "").lower()
+        self.assertIn("model/stl", ctype)
+        self.assertIn("attachment", cdisp)
+        self.assertIn(".stl", cdisp)
+        self.assertGreater(len(blob), 84)
+        n_tris = struct.unpack("<I", blob[80:84])[0]
+        self.assertGreater(n_tris, 0)
+        self.assertEqual(len(blob), 84 + 50 * n_tris)
+
     def test_fetch_skin_invalid_username_returns_400(self) -> None:
         for bad_username in ("", "   ", "bad name!", "x" * 17):
             with self.subTest(username=bad_username):
@@ -923,7 +1017,7 @@ class TestLiveHttpServer(unittest.TestCase, TestIntegrationHelpersMixin):
                     method="POST",
                 )
                 with self.assertRaises(urllib.error.HTTPError) as ctx:
-                    urllib.request.urlopen(req, timeout=10.0)
+                    self._opener.open(req, timeout=10.0)
                 self.assertEqual(ctx.exception.code, 400)
                 err_body = json.loads(ctx.exception.read().decode("utf-8"))
                 self.assertIn("error", err_body)
