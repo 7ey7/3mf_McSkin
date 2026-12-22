@@ -5,10 +5,8 @@ Browser-basierter **Multi-Color 3D-Druck-Generator** für Minecraft-Skins und pa
 ## Live-Demo (GitHub Pages)
 
 ```
-https://7ey7.github.io/pixelstudio/
+https://7ey7.github.io/3mf_mcskin
 ```
-
-(z. B. `https://7ey7.github.io/pixelstudio/`)
 
 > **Hinweis zum Browser-Modus:** Auf GitHub Pages läuft das komplette Python-Backend (`numpy` + `Pillow` + `backend/*.py`) direkt im Browser per **Pyodide (WebAssembly)** in einem Web Worker. Beim ersten Laden werden ~10–20 s benötigt und es ist eine Internetverbindung für das Pyodide-CDN (`cdn.jsdelivr.net`) sowie die Minecraft-Skin-Suche (`mc-heads.net` / `minotar.net`) erforderlich.
 
