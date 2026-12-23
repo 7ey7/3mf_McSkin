@@ -740,5 +740,210 @@ class TestFetchMinecraftSkinByUsername(unittest.TestCase):
         self.assertEqual(p_preset["title"], "Classic Adventurer")
 
 
+def _make_7ey7_articulated_skin() -> bytes:
+    """Synthetic 7ey7-like multi-color skin exercising inter-limb joints and relief."""
+    arr = np.zeros((64, 64, 4), dtype=np.uint8)
+    orange = [0xFF, 0x5F, 0x08, 255]
+    green = [0x52, 0x7A, 0x50, 255]
+    black = [0x14, 0x14, 0x14, 255]
+    white = [0xF2, 0xF2, 0xF2, 255]
+    red = [0xFF, 0x00, 0x00, 255]
+    yellow = [0xFF, 0xCD, 0x00, 255]
+    tan = [0xB8, 0x85, 0x63, 255]
+
+    # Head base (0,0) 8x8x8: green face/head + eyes + orange hood outer layer
+    arr[0:8, 8:24] = green
+    arr[8:16, 0:32] = green
+    arr[12, 9] = white
+    arr[12, 10] = black
+    arr[12, 13] = black
+    arr[12, 14] = white
+    # Orange hood outer layer (32,0)
+    arr[0:8, 40:48] = orange
+    arr[8:16, 32:40] = orange
+    arr[8:16, 48:56] = orange
+    arr[8:16, 56:64] = orange
+    arr[8:10, 40:48] = orange
+    # Tan mouth on hat front (40..47, 8..15)
+    arr[13, 42:46] = tan
+    arr[14, 42:46] = tan
+
+    # Torso base (16,16) 8x4x12: orange hoodie with black top-reaching drawstrings
+    arr[16:20, 20:36] = orange
+    arr[20:32, 16:40] = orange
+    arr[20:27, 22] = black  # Left drawstring reaching top
+    arr[20:27, 25] = black  # Right drawstring reaching top
+    arr[19, 22] = black
+    arr[19, 25] = black
+    arr[30:32, 16:40] = black  # Dark waist hem
+
+    # Right Arm (40,16) 4x4x12: orange sleeve + green hand + black/red/yellow 2nd-layer armband
+    arr[16:20, 44:52] = orange
+    arr[20:29, 40:56] = orange
+    arr[29:32, 40:56] = green
+    # Outer layer armband (40,32): stacked 1-px black/red/yellow stripes wrapping arm
+    arr[41, 40:56] = black
+    arr[42, 40:56] = red
+    arr[43, 40:56] = yellow
+
+    # Left Arm (32,48) 4x4x12: orange sleeve + green hand
+    arr[48:52, 36:44] = orange
+    arr[52:61, 32:48] = orange
+    arr[61:64, 32:48] = green
+
+    # Legs: Right (0,16) & Left (16,48) — black upper pants (z=5..11) + white lower sneakers (z=0..4)
+    for lx, ly, olx, oly in ((0, 16, 0, 32), (16, 48, 0, 48)):
+        arr[ly : ly + 4, lx + 4 : lx + 8] = black  # Top
+        arr[ly : ly + 4, lx + 8 : lx + 12] = white  # Bottom sole
+        arr[ly + 4 : ly + 11, lx : lx + 16] = black  # Upper pants (7 px -> z=5..11)
+        arr[ly + 11 : ly + 16, lx : lx + 16] = white  # Lower sneakers (5 px -> z=0..4)
+        # Outer sneaker cuff relief
+        arr[oly + 11, olx : olx + 16] = white
+
+    return _encode_png(arr)
+
+
+class TestArticulatedJointsAndInteriorFill(unittest.TestCase):
+    def test_z_slice_interior_fill_two_tone_leg(self) -> None:
+        raw = _make_7ey7_articulated_skin()
+        parsed = parse_skin_image(raw)
+        vox = voxelize_minecraft_character(parsed["rgba"], slim_arms=False, include_outer_layer=True)
+        rleg = vox["parts_voxels"]["Right_Leg"]
+        # Strictly interior voxels at lower shoe slices (z=1..4) must be white, upper pants (z=5..10) black
+        for z in (1, 2, 3, 4):
+            self.assertEqual(rleg[(-2, 0, z)], "#F2F2F2", f"Expected white interior at z={z}")
+        for z in (5, 6, 7, 8, 9, 10):
+            self.assertEqual(rleg[(-2, 0, z)], "#141414", f"Expected black interior at z={z}")
+
+    def test_homogenize_joint_pads_preserves_exterior_pixels(self) -> None:
+        from backend.minecraft_skin import _homogenize_interlimb_joint_pads, _part_specs
+
+        raw = _make_7ey7_articulated_skin()
+        parsed = parse_skin_image(raw)
+        vox = voxelize_minecraft_character(parsed["rgba"], slim_arms=False, include_outer_layer=True)
+        specs = {sp["name"]: sp for sp in _part_specs(slim_arms=False)}
+
+        # Check Torso exterior front/back/top-drawstring corners remain untouched
+        torso_before = vox["parts_voxels"]["Torso"]
+        torso_after = _homogenize_interlimb_joint_pads("Torso", torso_before, specs["Torso"])
+        for x in range(-4, 4):
+            for z in range(12, 24):
+                self.assertEqual(torso_after[(x, -2, z)], torso_before[(x, -2, z)])
+                self.assertEqual(torso_after[(x, 1, z)], torso_before[(x, 1, z)])
+        # Top neck seam pad (-1..0, -1..0, 21..23) is homogenized to single color
+        neck_colors = {
+            torso_after[(x, y, z)]
+            for x in (-1, 0)
+            for y in (-1, 0)
+            for z in (21, 22, 23)
+        }
+        self.assertEqual(len(neck_colors), 1)
+
+        # Check Right_Arm outer face (x=-8) is untouched
+        rarm_before = vox["parts_voxels"]["Right_Arm"]
+        rarm_after = _homogenize_interlimb_joint_pads("Right_Arm", rarm_before, specs["Right_Arm"])
+        for y in range(-2, 2):
+            for z in range(12, 24):
+                self.assertEqual(rarm_after[(-8, y, z)], rarm_before[(-8, y, z)])
+
+    @unittest.skipUnless(_voxel_cad_available(), "backend.voxel_cad not yet created")
+    def test_extra_joints_synchronized_dimensions_classic_and_slim(self) -> None:
+        from backend.minecraft_skin import _build_articulated_extra_joints
+
+        for slim in (False, True):
+            for ctype in ("auto", "snap_peg", "dovetail"):
+                torso_joints = {
+                    j["name"]: j for j in _build_articulated_extra_joints("Torso", 2.5, ctype, slim_arms=slim)
+                }
+                pairs = (
+                    ("Neck Joint", "Head", "Neck Socket"),
+                    ("Right Shoulder Joint", "Right_Arm", "Right Shoulder Socket"),
+                    ("Left Shoulder Joint", "Left_Arm", "Left Shoulder Socket"),
+                    ("Right Hip Joint", "Right_Leg", "Right Hip Socket"),
+                    ("Left Hip Joint", "Left_Leg", "Left Hip Socket"),
+                )
+                for mname, limb, fname in pairs:
+                    fj = {j["name"]: j for j in _build_articulated_extra_joints(limb, 2.5, ctype, slim_arms=slim)}[fname]
+                    mj = torso_joints[mname]
+                    self.assertEqual(mj["center_mm"], fj["center_mm"])
+                    self.assertEqual(mj["peg_radius_mm"], fj["peg_radius_mm"])
+                    self.assertEqual(mj["peg_length_mm"], fj["peg_length_mm"])
+                    self.assertEqual(mj["connector_type"], fj["connector_type"])
+
+    @unittest.skipUnless(_voxel_cad_available(), "backend.voxel_cad not yet created")
+    def test_7ey7_articulated_all_interlimb_joints_and_no_loose_parts(self) -> None:
+        raw = _make_7ey7_articulated_skin()
+        clearance = 0.20
+        proj = build_minecraft_3mf_project(
+            skin_bytes=raw,
+            options={
+                "voxel_size_mm": 2.5,
+                "max_colors": 12,
+                "color_tolerance": 32.0,
+                "include_outer_layer": True,
+                "outer_layer_scale": 0.40,
+                "separate_by_color": True,
+                "articulated_limbs": True,
+                "clearance_mm": clearance,
+                "connector_type": "auto",
+            },
+        )
+        parts = proj["assembled_parts"]
+        self.assertGreater(len(parts), 6)
+
+        # Every separated part across all 6 limbs must be watertight & have >= 1 connector
+        loose = []
+        for p in parts:
+            b, nm, vol = _check_manifold_quick(p["vertices"], p["triangles"])
+            self.assertEqual(b, 0, f"Boundary edges on {p['part_id']}")
+            self.assertEqual(nm, 0, f"Non-manifold edges on {p['part_id']}")
+            self.assertGreater(vol, 0.0, f"Non-positive volume on {p['part_id']}")
+            if not p.get("connectors"):
+                loose.append(p["part_id"])
+        self.assertEqual(loose, [], f"Loose unattached parts found: {loose}")
+
+        # Collect actual inter-limb connectors by name and role
+        male_conns: dict[str, dict] = {}
+        female_conns: dict[str, dict] = {}
+        for p in parts:
+            for c in p.get("connectors") or []:
+                cname = str(c.get("name", ""))
+                if c.get("role") == "male" and cname:
+                    male_conns[cname] = c
+                elif c.get("role") == "female" and cname:
+                    female_conns[cname] = c
+
+        joint_pairs = (
+            ("Neck Joint", "Neck Socket"),
+            ("Right Shoulder Joint", "Right Shoulder Socket"),
+            ("Left Shoulder Joint", "Left Shoulder Socket"),
+            ("Right Hip Joint", "Right Hip Socket"),
+            ("Left Hip Joint", "Left Hip Socket"),
+        )
+        for mname, fname in joint_pairs:
+            self.assertIn(mname, male_conns, f"Missing male {mname}; got {sorted(male_conns)}")
+            self.assertIn(fname, female_conns, f"Missing female {fname}; got {sorted(female_conns)}")
+            mc = male_conns[mname]
+            fc = female_conns[fname]
+            for i in range(3):
+                self.assertAlmostEqual(
+                    float(mc["center_mm"][i]),
+                    float(fc["center_mm"][i]),
+                    places=3,
+                    msg=f"center_mm mismatch on {mname}/{fname}",
+                )
+            self.assertAlmostEqual(
+                float(mc["radius_mm"]),
+                float(fc["radius_mm"]),
+                places=3,
+                msg=f"radius_mm mismatch on {mname}/{fname}",
+            )
+            self.assertGreaterEqual(
+                float(fc["length_mm"]),
+                float(mc["length_mm"]) + clearance - 1e-3,
+                f"female socket too shallow on {mname}/{fname}",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1553,6 +1553,69 @@ def _find_coplanar_patch_component(
     return best_comp
 
 
+def _point_in_tri_2d(
+    pt: tuple[float, float],
+    a: tuple[float, float],
+    b: tuple[float, float],
+    c: tuple[float, float],
+    eps: float = 1e-4,
+) -> bool:
+    v0x, v0y = b[0] - a[0], b[1] - a[1]
+    v1x, v1y = c[0] - a[0], c[1] - a[1]
+    v2x, v2y = pt[0] - a[0], pt[1] - a[1]
+    den = v0x * v1y - v1x * v0y
+    if abs(den) < 1e-12:
+        return False
+    u = (v2x * v1y - v1x * v2y) / den
+    v = (v0x * v2y - v2x * v0y) / den
+    return u >= -eps and v >= -eps and (u + v) <= 1.0 + eps
+
+
+def _seg_intersects_open_box_2d(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    half_box: float,
+) -> bool:
+    """Liang-Barsky test: does segment p0->p1 enter open square (-hb, +hb)^2?"""
+    hb = half_box
+    dx, dy = p1[0] - p0[0], p1[1] - p0[1]
+    t0, t1 = 0.0, 1.0
+    for p, q in ((-dx, p0[0] + hb), (dx, hb - p0[0]), (-dy, p0[1] + hb), (dy, hb - p0[1])):
+        if abs(p) < 1e-12:
+            if q <= 0.0:
+                return False
+        else:
+            r = q / p
+            if p < 0.0:
+                if r > t1:
+                    return False
+                if r > t0:
+                    t0 = r
+            else:
+                if r < t0:
+                    return False
+                if r < t1:
+                    t1 = r
+    return t1 > t0 + 1e-6
+
+
+def _quick_local_manifold_ok(vertices: list[list[float]], triangles: list[list[int]]) -> bool:
+    """Fast check for 0 boundary edges, 0 non-manifold edges, 0 duplicate directed half-edges."""
+    directed: Counter[tuple[int, int]] = Counter()
+    undirected: Counter[tuple[int, int]] = Counter()
+    for a, b, c in triangles:
+        if a == b or b == c or c == a:
+            return False
+        for u, v in ((a, b), (b, c), (c, a)):
+            directed[(u, v)] += 1
+            undirected[(u, v) if u < v else (v, u)] += 1
+    if any(cnt != 1 for cnt in directed.values()):
+        return False
+    if any(cnt != 2 for cnt in undirected.values()):
+        return False
+    return True
+
+
 def _stitch_planar_connector(
     vertices: list[list[float]],
     triangles: list[list[int]],
@@ -1565,11 +1628,15 @@ def _stitch_planar_connector(
     length_mm: float,
     patch_max_uv: tuple[float, float] | None = None,
     clip_ranges: list[tuple[tuple[float, float, float], float, float]] | None = None,
+    exact_r_m: bool = False,
 ) -> tuple[list[list[float]], list[list[int]], dict[str, Any]] | None:
     """
     Stitch a 100% 2-manifold planar collar connector (snap_peg or dovetail,
     male or female) onto the coplanar face of ``(vertices, triangles)`` facing
     ``normal`` around ``center_mm``.
+
+    When ``exact_r_m=True``, rejects candidate patches that would shrink ``r_eff``
+    below ``r_m`` (preserving matched male/female radii across paired joints).
 
     Returns ``(new_verts, new_tris, connector_meta)`` or ``None`` if the patch
     cannot safely accommodate the connector.
@@ -1577,123 +1644,231 @@ def _stitch_planar_connector(
     ctype = "dovetail" if connector_type == "dovetail" else "snap_peg"
     t1, t2, nn = _basis_from_normal(normal)
 
+    if role == "female":
+        if ctype == "dovetail":
+            req_outer_r = float(r_m) * 1.22 + float(clearance_mm) + 0.28
+        else:
+            req_outer_r = float(r_m) + float(clearance_mm) + 0.42
+    else:
+        req_outer_r = (float(r_m) * 1.15 if ctype == "dovetail" else float(r_m)) + 0.15
+
     # Try candidate coplanar patches: requested extent -> full face -> compact local rectangles
     # (the local fallback handles concave/holed walls where a mortise was carved nearby).
     extent_candidates: list[tuple[float, float] | None] = []
     if patch_max_uv is not None:
         extent_candidates.append(patch_max_uv)
     extent_candidates.append(None)
-    for factor in (3.2, 4.4, 2.6):
-        pad = max(3.5, float(r_m) * factor + (clearance_mm if role == "female" else 0.0))
+    for factor in (1.55, 1.85, 2.2, 2.6, 3.2, 4.4):
+        pad = max(1.15, req_outer_r * factor)
         extent_candidates.append((pad * 2.0, pad * 2.0))
 
-    chosen: tuple[list[int], list[int], float, tuple[float, float, float], list[tuple[float, float]], float, list[tuple[float, list[tuple[float, float]]]], list] | None = None
-    for ext in extent_candidates:
-        found = _find_coplanar_patch_component(
-            vertices,
-            triangles,
-            nn,
-            center_mm,
-            plane_tol=0.12,
-            max_extent_uv=ext,
-            clip_ranges=clip_ranges,
-        )
-        if found is None:
-            continue
-        cand_tris, cand_loop, cand_d = found
-        c_on_plane = _v_add(center_mm, _v_scale(nn, cand_d - _v_dot(center_mm, nn)))
-        outer_uv: list[tuple[float, float]] = []
-        for vi in cand_loop:
-            rel = _v_sub(vertices[vi], c_on_plane)
-            outer_uv.append((_v_dot(rel, t1), _v_dot(rel, t2)))
+    def _try_stitch_on_mesh(
+        m_verts: list[list[float]],
+        m_tris: list[list[int]],
+        exts: list[tuple[float, float] | None],
+        c_ranges: list[tuple[tuple[float, float, float], float, float]] | None,
+    ) -> tuple[list[list[float]], list[list[int]], dict[str, Any]] | None:
+        chosen = None
+        for ext in exts:
+            found = _find_coplanar_patch_component(
+                m_verts,
+                m_tris,
+                nn,
+                center_mm,
+                plane_tol=0.12,
+                max_extent_uv=ext,
+                clip_ranges=c_ranges,
+            )
+            if found is None:
+                continue
+            cand_tris, cand_loop, cand_d = found
+            c_on_plane = _v_add(center_mm, _v_scale(nn, cand_d - _v_dot(center_mm, nn)))
+            outer_uv: list[tuple[float, float]] = []
+            for vi in cand_loop:
+                rel = _v_sub(m_verts[vi], c_on_plane)
+                outer_uv.append((_v_dot(rel, t1), _v_dot(rel, t2)))
 
-        min_bound = _min_dist_to_poly_edges_2d((0.0, 0.0), outer_uv)
-        if min_bound < 0.75:
-            continue
-        max_inner_r = min_bound - 0.30
-        if ctype == "dovetail":
-            max_r = (max_inner_r - (clearance_mm + 0.25 if role == "female" else 0.0)) / 1.22
-        else:
-            max_r = max_inner_r - (clearance_mm + 0.30 if role == "female" else 0.0)
-        r_eff = min(float(r_m), max_r)
-        if r_eff < 0.45:
-            continue
+            min_bound = _min_dist_to_poly_edges_2d((0.0, 0.0), outer_uv)
+            if min_bound < 0.75:
+                continue
+            max_inner_r = min_bound - 0.30
+            if ctype == "dovetail":
+                max_r = (max_inner_r - (clearance_mm + 0.25 if role == "female" else 0.0)) / 1.22
+            else:
+                max_r = max_inner_r - (clearance_mm + 0.30 if role == "female" else 0.0)
+            r_eff = min(float(r_m), max_r)
+            if exact_r_m and r_eff < float(r_m) - 1e-4:
+                continue
+            if exact_r_m:
+                r_eff = float(r_m)
+            if r_eff < 0.45:
+                continue
 
-        rings = _connector_rings_local(ctype, role, r_eff, length_mm, clearance_mm)
-        inner_uv = rings[0][1]
-        if any(
-            (not _point_in_poly_2d(pt, outer_uv)) or (_min_dist_to_poly_edges_2d(pt, outer_uv) < 0.04)
-            for pt in inner_uv
-        ):
-            continue
-        collar_refs = _triangulate_collar_2d(outer_uv, inner_uv)
-        if collar_refs is None:
-            continue
-        chosen = (cand_tris, cand_loop, cand_d, c_on_plane, outer_uv, r_eff, rings, collar_refs)
-        break
+            rings = _connector_rings_local(ctype, role, r_eff, length_mm, clearance_mm)
+            inner_uv = rings[0][1]
+            if any(
+                (not _point_in_poly_2d(pt, outer_uv)) or (_min_dist_to_poly_edges_2d(pt, outer_uv) < 0.04)
+                for pt in inner_uv
+            ):
+                continue
+            collar_refs = _triangulate_collar_2d(outer_uv, inner_uv)
+            if collar_refs is None:
+                continue
+            chosen = (cand_tris, cand_loop, cand_d, c_on_plane, outer_uv, r_eff, rings, collar_refs)
+            break
 
-    if chosen is None:
-        return None
+        if chosen is None:
+            return None
 
-    patch_tris, outer_loop, _plane_d, c_on_plane, _outer_uv, r_eff, rings, collar_refs = chosen
+        patch_tris, outer_loop, _plane_d, c_on_plane, _outer_uv, r_eff, rings, collar_refs = chosen
 
-    # Commit modifications onto copied arrays
-    new_verts = [list(v) for v in vertices]
-    patch_set = set(patch_tris)
-    new_tris = [list(t) for i, t in enumerate(triangles) if i not in patch_set]
+        new_verts = [list(v) for v in m_verts]
+        patch_set = set(patch_tris)
+        new_tris = [list(t) for i, t in enumerate(m_tris) if i not in patch_set]
 
-    def _to_world(u: float, v: float, z: float) -> list[float]:
-        return [
-            float(c_on_plane[0] + t1[0] * u + t2[0] * v + nn[0] * z),
-            float(c_on_plane[1] + t1[1] * u + t2[1] * v + nn[1] * z),
-            float(c_on_plane[2] + t1[2] * u + t2[2] * v + nn[2] * z),
-        ]
+        def _to_world(u: float, v: float, z: float) -> list[float]:
+            return [
+                float(c_on_plane[0] + t1[0] * u + t2[0] * v + nn[0] * z),
+                float(c_on_plane[1] + t1[1] * u + t2[1] * v + nn[1] * z),
+                float(c_on_plane[2] + t1[2] * u + t2[2] * v + nn[2] * z),
+            ]
 
-    ring_vert_ids: list[list[int]] = []
-    for z_loc, poly in rings:
-        ids: list[int] = []
-        for u, v in poly:
-            ids.append(len(new_verts))
-            new_verts.append(_to_world(u, v, z_loc))
-        ring_vert_ids.append(ids)
+        ring_vert_ids: list[list[int]] = []
+        for z_loc, poly in rings:
+            ids: list[int] = []
+            for u, v in poly:
+                ids.append(len(new_verts))
+                new_verts.append(_to_world(u, v, z_loc))
+            ring_vert_ids.append(ids)
 
-    base_inner_ids = ring_vert_ids[0]
-    for r0, r1, r2 in collar_refs:
-        v0 = outer_loop[r0[1]] if r0[0] == "o" else base_inner_ids[r0[1]]
-        v1 = outer_loop[r1[1]] if r1[0] == "o" else base_inner_ids[r1[1]]
-        v2 = outer_loop[r2[1]] if r2[0] == "o" else base_inner_ids[r2[1]]
-        new_tris.append([v0, v1, v2])
+        base_inner_ids = ring_vert_ids[0]
+        for r0, r1, r2 in collar_refs:
+            v0 = outer_loop[r0[1]] if r0[0] == "o" else base_inner_ids[r0[1]]
+            v1 = outer_loop[r1[1]] if r1[0] == "o" else base_inner_ids[r1[1]]
+            v2 = outer_loop[r2[1]] if r2[0] == "o" else base_inner_ids[r2[1]]
+            new_tris.append([v0, v1, v2])
 
-    # Loft walls connecting successive rings (works identically for male +z and female -z!)
-    k = len(base_inner_ids)
-    for ri in range(len(ring_vert_ids) - 1):
-        ra = ring_vert_ids[ri]
-        rb = ring_vert_ids[ri + 1]
+        k = len(base_inner_ids)
+        for ri in range(len(ring_vert_ids) - 1):
+            ra = ring_vert_ids[ri]
+            rb = ring_vert_ids[ri + 1]
+            for j in range(k):
+                jn = (j + 1) % k
+                new_tris.append([ra[j], ra[jn], rb[jn]])
+                new_tris.append([ra[j], rb[jn], rb[j]])
+
+        z_end = rings[-1][0]
+        cap_center_id = len(new_verts)
+        new_verts.append(_to_world(0.0, 0.0, z_end))
+        last_ring = ring_vert_ids[-1]
         for j in range(k):
             jn = (j + 1) % k
-            new_tris.append([ra[j], ra[jn], rb[jn]])
-            new_tris.append([ra[j], rb[jn], rb[j]])
+            new_tris.append([last_ring[j], last_ring[jn], cap_center_id])
 
-    # Closed end cap / socket floor
-    z_end = rings[-1][0]
-    cap_center_id = len(new_verts)
-    new_verts.append(_to_world(0.0, 0.0, z_end))
-    last_ring = ring_vert_ids[-1]
-    for j in range(k):
-        jn = (j + 1) % k
-        new_tris.append([last_ring[j], last_ring[jn], cap_center_id])
+        actual_depth = abs(z_end)
+        meta = {
+            "type": ctype,
+            "role": role,
+            "axis": [round(float(nn[0]), 6), round(float(nn[1]), 6), round(float(nn[2]), 6)],
+            "clearance_mm": round(float(clearance_mm), 4),
+            "radius_mm": round(float(r_eff), 3),
+            "length_mm": round(float(actual_depth), 3),
+            "center_mm": [round(float(c_on_plane[0]), 3), round(float(c_on_plane[1]), 3), round(float(c_on_plane[2]), 3)],
+        }
+        return new_verts, new_tris, meta
 
-    actual_depth = abs(z_end)
-    meta = {
-        "type": ctype,
-        "role": role,
-        "axis": [round(float(nn[0]), 6), round(float(nn[1]), 6), round(float(nn[2]), 6)],
-        "clearance_mm": round(float(clearance_mm), 4),
-        "radius_mm": round(float(r_eff), 3),
-        "length_mm": round(float(actual_depth), 3),
-        "center_mm": [round(float(c_on_plane[0]), 3), round(float(c_on_plane[1]), 3), round(float(c_on_plane[2]), 3)],
-    }
-    return new_verts, new_tris, meta
+    res = _try_stitch_on_mesh(vertices, triangles, extent_candidates, clip_ranges)
+    if res is not None:
+        return res
+
+    # Split-Window Fallback: isolate a clean convex square around center_mm by bisecting
+    # coplanar face triangles along 4 lines (handles U-notched neck decks / nearby mortise holes).
+    d_target = _v_dot(center_mm, nn)
+    coplanar_tris: list[int] = []
+    d_sum = 0.0
+    for ti, (a, b, c) in enumerate(triangles):
+        va, vb, vc = vertices[a], vertices[b], vertices[c]
+        da, db, dc = _v_dot(va, nn), _v_dot(vb, nn), _v_dot(vc, nn)
+        if abs(da - d_target) > 0.12 or abs(db - d_target) > 0.12 or abs(dc - d_target) > 0.12:
+            continue
+        fn = _v_norm(_v_cross(_v_sub(vb, va), _v_sub(vc, va)))
+        if _v_dot(fn, nn) > 0.99:
+            coplanar_tris.append(ti)
+            d_sum += (da + db + dc) / 3.0
+    if not coplanar_tris:
+        return None
+    plane_d = d_sum / len(coplanar_tris)
+    c_on_plane = _v_add(center_mm, _v_scale(nn, plane_d - _v_dot(center_mm, nn)))
+
+    # Project coplanar triangles & their boundary edges onto (t1, t2) centered at c_on_plane
+    ec: Counter[tuple[int, int]] = Counter()
+    tri_uvs: list[tuple[tuple[float, float], tuple[float, float], tuple[float, float]]] = []
+    for ti in coplanar_tris:
+        a, b, c = triangles[ti]
+        pts_uv = tuple(
+            (_v_dot(_v_sub(vertices[vi], c_on_plane), t1), _v_dot(_v_sub(vertices[vi], c_on_plane), t2))
+            for vi in (a, b, c)
+        )
+        tri_uvs.append(pts_uv)  # type: ignore[arg-type]
+        ec[(a, b)] += 1
+        ec[(b, c)] += 1
+        ec[(c, a)] += 1
+    bedges_uv = [
+        (
+            (_v_dot(_v_sub(vertices[u], c_on_plane), t1), _v_dot(_v_sub(vertices[u], c_on_plane), t2)),
+            (_v_dot(_v_sub(vertices[v], c_on_plane), t1), _v_dot(_v_sub(vertices[v], c_on_plane), t2)),
+        )
+        for (u, v), cnt in ec.items()
+        if cnt == 1 and ec.get((v, u), 0) == 0
+    ]
+
+    # Try compact half_box around req_outer_r (+extra margin for female teardrop peak)
+    extra_td = 0.22 if (role == "female" and ctype == "snap_peg") else 0.0
+    hb_candidates = [req_outer_r + 0.32 + extra_td]
+    if extra_td == 0.0:
+        hb_candidates.append(req_outer_r + 0.50)
+
+    c1 = _v_dot(c_on_plane, t1)
+    c2 = _v_dot(c_on_plane, t2)
+    for half_box in hb_candidates:
+        if half_box < 0.85:
+            continue
+        inner_hb = max(0.05, half_box - 0.04)
+        # 13-point coverage test: 3x3 grid + 4 mid-edges
+        test_pts = [
+            (sx * half_box, sy * half_box)
+            for sx in (-1.0, 0.0, 1.0)
+            for sy in (-1.0, 0.0, 1.0)
+        ] + [
+            (-0.5 * half_box, 0.0),
+            (0.5 * half_box, 0.0),
+            (0.0, -0.5 * half_box),
+            (0.0, 0.5 * half_box),
+        ]
+        if not all(any(_point_in_tri_2d(pt, a, b, c) for a, b, c in tri_uvs) for pt in test_pts):
+            continue
+        if any(_seg_intersects_open_box_2d(p0, p1, inner_hb) for p0, p1 in bedges_uv):
+            continue
+
+        # Copy mesh, bisect along 4 square lines, and stitch onto isolated square patch
+        w_verts = [list(v) for v in vertices]
+        w_tris = [list(t) for t in triangles]
+        _split_coplanar_patch_by_line(w_verts, w_tris, nn, plane_d, t1, c1 - half_box)
+        _split_coplanar_patch_by_line(w_verts, w_tris, nn, plane_d, t1, c1 + half_box)
+        _split_coplanar_patch_by_line(w_verts, w_tris, nn, plane_d, t2, c2 - half_box)
+        _split_coplanar_patch_by_line(w_verts, w_tris, nn, plane_d, t2, c2 + half_box)
+
+        sq_ranges = [
+            (t1, c1 - half_box - 0.02, c1 + half_box + 0.02),
+            (t2, c2 - half_box - 0.02, c2 + half_box + 0.02),
+        ]
+        if clip_ranges:
+            sq_ranges = list(clip_ranges) + sq_ranges
+        sq_res = _try_stitch_on_mesh(w_verts, w_tris, [None], sq_ranges)
+        if sq_res is not None and _quick_local_manifold_ok(sq_res[0], sq_res[1]):
+            return sq_res
+
+    return None
 
 
 def _measure_voxel_backing_depth(
@@ -2052,21 +2227,243 @@ def orient_and_pack_parts_for_bed(
     return result
 
 
-# ---------------------------------------------------------------------------
-# Public API: Glue-Free Voxel Color Separation
-# ---------------------------------------------------------------------------
+def _mesh_region_blind_subgrid(
+    voxels: set[tuple[int, int, int]],
+    blind_mortises: dict[tuple[int, int, int], dict[str, Any]],
+    blind_tenons: dict[tuple[int, int, int], dict[str, Any]],
+    voxel_size_mm: float,
+    origin_mm: tuple[float, float, float],
+    axis_nodes_mm: tuple[dict[int, tuple[float, float]], dict[int, tuple[float, float]], dict[int, tuple[float, float]]] | None = None,
+) -> tuple[list[list[float]], list[list[int]]]:
+    """
+    Mesh a voxel region containing half-voxel blind mortise pockets (parent)
+    and/or clearance-inset blind tenon plugs (child) on a shared rectilinear
+    sub-grid where affected indices subdivide into 3 contiguous slices
+    ``[c0, c0 + lo_off, c1 - hi_off, c1]``. Guaranteed 100% closed 2-manifold.
+    """
+    all_cells = set(voxels) | set(blind_tenons.keys())
+    if not all_cells:
+        return [], []
+
+    S = float(voxel_size_mm)
+    origin = (float(origin_mm[0]), float(origin_mm[1]), float(origin_mm[2]))
+    min_c = [min(p[k] for p in all_cells) for k in range(3)]
+    max_c = [max(p[k] for p in all_cells) for k in range(3)]
+
+    # Per (axis_idx, cell_idx): (lo_off, hi_off) sub-split widths inside [c0, c1]
+    axis_lo_off: list[dict[int, float]] = [{}, {}, {}]
+    axis_hi_off: list[dict[int, float]] = [{}, {}, {}]
+
+    def _register_split(ak: int, ci: int, lo_off: float, hi_off: float) -> None:
+        c0, c1 = _cell_span(ak, ci, S, origin, axis_nodes_mm)
+        w = c1 - c0
+        lo_c = max(0.05, min(float(lo_off), 0.44 * w))
+        hi_c = max(0.05, min(float(hi_off), 0.44 * w))
+        if lo_c + hi_c >= w - 0.04:
+            scale = (0.86 * w) / (lo_c + hi_c)
+            lo_c *= scale
+            hi_c *= scale
+        # For lateral splits keep the largest safe wall margin; for axial keep tight pocket
+        axis_lo_off[ak][ci] = max(axis_lo_off[ak].get(ci, 0.0), lo_c)
+        axis_hi_off[ak][ci] = max(axis_hi_off[ak].get(ci, 0.0), hi_c)
+
+    for p0, bm in blind_mortises.items():
+        ax = bm["axis"]
+        ax_i = 0 if ax[0] != 0 else (1 if ax[1] != 0 else 2)
+        u_i, v_i = [k for k in range(3) if k != ax_i]
+        _register_split(u_i, p0[u_i], bm["m_u"], bm["m_u"])
+        _register_split(v_i, p0[v_i], bm["m_v"], bm["m_v"])
+        # Keep >= 0.45 * w back wall: pocket is at +ax side (hi_off) or -ax side (lo_off)
+        c0, c1 = _cell_span(ax_i, p0[ax_i], S, origin, axis_nodes_mm)
+        aw = c1 - c0
+        d = min(bm["depth_mm"], 0.48 * aw if (p0[ax_i] in axis_lo_off[ax_i] or p0[ax_i] in axis_hi_off[ax_i]) else 0.56 * aw)
+        if ax[ax_i] > 0:
+            axis_hi_off[ax_i][p0[ax_i]] = max(axis_hi_off[ax_i].get(p0[ax_i], 0.0), d)
+            axis_lo_off[ax_i].setdefault(p0[ax_i], 0.0)
+        else:
+            axis_lo_off[ax_i][p0[ax_i]] = max(axis_lo_off[ax_i].get(p0[ax_i], 0.0), d)
+            axis_hi_off[ax_i].setdefault(p0[ax_i], 0.0)
+
+    for p0, bt in blind_tenons.items():
+        ax = bt["axis"]
+        ax_i = 0 if ax[0] != 0 else (1 if ax[1] != 0 else 2)
+        u_i, v_i = [k for k in range(3) if k != ax_i]
+        _register_split(u_i, p0[u_i], bt["ins_u"], bt["ins_u"])
+        _register_split(v_i, p0[v_i], bt["ins_v"], bt["ins_v"])
+        c0, c1 = _cell_span(ax_i, p0[ax_i], S, origin, axis_nodes_mm)
+        aw = c1 - c0
+        t_len = max(0.18, min(bt["t_len"], 0.85 * aw))
+        if ax[ax_i] > 0:
+            axis_hi_off[ax_i][p0[ax_i]] = max(axis_hi_off[ax_i].get(p0[ax_i], 0.0), t_len)
+            axis_lo_off[ax_i].setdefault(p0[ax_i], 0.0)
+        else:
+            axis_lo_off[ax_i][p0[ax_i]] = max(axis_lo_off[ax_i].get(p0[ax_i], 0.0), t_len)
+            axis_hi_off[ax_i].setdefault(p0[ax_i], 0.0)
+
+    # Build contiguous node arrays and map each integer cell index -> list of sub-indices
+    node_coords: list[list[float]] = [[], [], []]
+    cell_sub_ranges: list[dict[int, list[int]]] = [{}, {}, {}]
+    cell_slice_kind: list[dict[int, list[str]]] = [{}, {}, {}]  # 'lo', 'mid', 'hi', or 'full'
+    for ak in range(3):
+        coords: list[float] = []
+        last_hi = 0.0
+        for ci in range(min_c[ak], max_c[ak] + 1):
+            c0, c1 = _cell_span(ak, ci, S, origin, axis_nodes_mm)
+            w = c1 - c0
+            lo_o = axis_lo_off[ak].get(ci, 0.0)
+            hi_o = axis_hi_off[ak].get(ci, 0.0)
+            cuts: list[float] = [c0]
+            kinds: list[str] = []
+            if lo_o > 1e-4 and hi_o > 1e-4 and lo_o + hi_o < w - 1e-3:
+                cuts.extend([c0 + lo_o, c1 - hi_o])
+                kinds = ["lo", "mid", "hi"]
+            elif lo_o > 1e-4 and lo_o < w - 1e-3:
+                cuts.append(c0 + lo_o)
+                kinds = ["lo", "hi"]
+            elif hi_o > 1e-4 and hi_o < w - 1e-3:
+                cuts.append(c1 - hi_o)
+                kinds = ["lo", "hi"]
+            else:
+                kinds = ["full"]
+            start_s = len(coords)
+            coords.extend(cuts)
+            cell_sub_ranges[ak][ci] = list(range(start_s, start_s + len(kinds)))
+            cell_slice_kind[ak][ci] = kinds
+            last_hi = c1
+        coords.append(last_hi)
+        node_coords[ak] = coords
+
+    # Populate occupied sub-cells
+    sub_occupied: set[tuple[int, int, int]] = set()
+    for vx, vy, vz in voxels:
+        bm = blind_mortises.get((vx, vy, vz))
+        xs_r = cell_sub_ranges[0][vx]
+        ys_r = cell_sub_ranges[1][vy]
+        zs_r = cell_sub_ranges[2][vz]
+        if bm is None:
+            for sx in xs_r:
+                for sy in ys_r:
+                    for sz in zs_r:
+                        sub_occupied.add((sx, sy, sz))
+        else:
+            ax = bm["axis"]
+            ax_i = 0 if ax[0] != 0 else (1 if ax[1] != 0 else 2)
+            u_i, v_i = [k for k in range(3) if k != ax_i]
+            # Pocket occupies center ('mid') on u, v and front ('hi' if +ax else 'lo') on ax_i
+            ukinds = cell_slice_kind[u_i][(vx, vy, vz)[u_i]]
+            vkinds = cell_slice_kind[v_i][(vx, vy, vz)[v_i]]
+            akinds = cell_slice_kind[ax_i][(vx, vy, vz)[ax_i]]
+            front_kind = "hi" if ax[ax_i] > 0 else "lo"
+            for ix_k, sx in enumerate(xs_r):
+                for iy_k, sy in enumerate(ys_r):
+                    for iz_k, sz in enumerate(zs_r):
+                        ks = (
+                            cell_slice_kind[0][vx][ix_k],
+                            cell_slice_kind[1][vy][iy_k],
+                            cell_slice_kind[2][vz][iz_k],
+                        )
+                        is_pocket = (
+                            ks[u_i] == "mid"
+                            and ks[v_i] == "mid"
+                            and ks[ax_i] == front_kind
+                            and "mid" in ukinds
+                            and "mid" in vkinds
+                            and front_kind in akinds
+                        )
+                        if not is_pocket:
+                            sub_occupied.add((sx, sy, sz))
+
+    # Add blind tenon plugs on child
+    for p0, bt in blind_tenons.items():
+        ax = bt["axis"]
+        ax_i = 0 if ax[0] != 0 else (1 if ax[1] != 0 else 2)
+        u_i, v_i = [k for k in range(3) if k != ax_i]
+        front_kind = "hi" if ax[ax_i] > 0 else "lo"
+        xs_r = cell_sub_ranges[0][p0[0]]
+        ys_r = cell_sub_ranges[1][p0[1]]
+        zs_r = cell_sub_ranges[2][p0[2]]
+        for ix_k, sx in enumerate(xs_r):
+            for iy_k, sy in enumerate(ys_r):
+                for iz_k, sz in enumerate(zs_r):
+                    ks = (
+                        cell_slice_kind[0][p0[0]][ix_k],
+                        cell_slice_kind[1][p0[1]][iy_k],
+                        cell_slice_kind[2][p0[2]][iz_k],
+                    )
+                    if ks[u_i] == "mid" and ks[v_i] == "mid" and ks[ax_i] == front_kind:
+                        sub_occupied.add((sx, sy, sz))
+
+    verts, tris, _ = _mesh_rectilinear_grid(
+        sub_occupied, node_coords[0], node_coords[1], node_coords[2]
+    )
+    cv, ct, _ = _compact_and_clean(verts, tris)
+    return cv, ct
+
+
+def _resolve_ej_center_mm(
+    ej: dict[str, Any],
+    S: float,
+    origin: tuple[float, float, float],
+    axis_nodes_mm: tuple[dict[int, tuple[float, float]], dict[int, tuple[float, float]], dict[int, tuple[float, float]]] | None,
+    axis_card: tuple[int, int, int],
+) -> tuple[float, float, float] | None:
+    if ej.get("center_mm") is not None:
+        cm = ej["center_mm"]
+        return (float(cm[0]), float(cm[1]), float(cm[2]))
+    if ej.get("target_voxel_face") is not None:
+        tvf = ej["target_voxel_face"]
+        vx, vy, vz = tvf["voxel"]
+        fn = _snap_axis_to_cardinal(tvf.get("normal", axis_card))
+        xs0, xs1 = _cell_span(0, int(vx), S, origin, axis_nodes_mm)
+        ys0, ys1 = _cell_span(1, int(vy), S, origin, axis_nodes_mm)
+        zs0, zs1 = _cell_span(2, int(vz), S, origin, axis_nodes_mm)
+        cx_mm = xs1 if fn[0] > 0 else (xs0 if fn[0] < 0 else 0.5 * (xs0 + xs1))
+        cy_mm = ys1 if fn[1] > 0 else (ys0 if fn[1] < 0 else 0.5 * (ys0 + ys1))
+        cz_mm = zs1 if fn[2] > 0 else (zs0 if fn[2] < 0 else 0.5 * (zs0 + zs1))
+        return (cx_mm, cy_mm, cz_mm)
+    return None
 
 def _optimize_interior_voxels(grid: dict[tuple[int, int, int], str]) -> dict[tuple[int, int, int], str]:
-    """Step 1: Reassign strictly interior voxels to the dominant color of their connected solid."""
+    """
+    Step 1: Local multi-source surface-BFS inward propagation within each
+    6-connected solid component. Horizontal neighbors carry weight 2 and vertical
+    neighbors weight 1 so two-tone vertical limbs fill each half cleanly with its
+    surrounding surface color, while uniform-shell solids collapse 100% to shell color.
+    """
     out = dict(grid)
     vset = set(grid.keys())
     for comp in _connected_components_6(vset):
-        color_counts = Counter(grid[v] for v in comp)
-        dominant = color_counts.most_common(1)[0][0]
-        for v in comp:
-            cx, cy, cz = v
-            if all((cx + dx, cy + dy, cz + dz) in vset for dx, dy, dz in _DIRS_6):
-                out[v] = dominant
+        surface = {
+            v for v in comp
+            if any((v[0] + dx, v[1] + dy, v[2] + dz) not in vset for dx, dy, dz in _DIRS_6)
+        }
+        unassigned = set(comp) - surface
+        if not unassigned:
+            continue
+        surf_freq = Counter(grid[v] for v in surface)
+        while unassigned:
+            updates: dict[tuple[int, int, int], str] = {}
+            for v in unassigned:
+                cx, cy, cz = v
+                weights: Counter[str] = Counter()
+                for dx, dy, dz in _DIRS_6:
+                    nb = (cx + dx, cy + dy, cz + dz)
+                    if nb in comp and nb not in unassigned:
+                        w = 2 if dz == 0 else 1
+                        weights[out[nb]] += w
+                if weights:
+                    best_col = min(
+                        weights.keys(),
+                        key=lambda col: (-weights[col], -surf_freq[col], col),
+                    )
+                    updates[v] = best_col
+            if not updates:
+                fallback = surf_freq.most_common(1)[0][0] if surf_freq else out[next(iter(comp))]
+                for v in unassigned:
+                    out[v] = fallback
+                break
+            out.update(updates)
+            unassigned.difference_update(updates.keys())
     return out
 
 
@@ -2323,41 +2720,339 @@ def separate_voxels_by_color_glue_free(
                 "color": col,
                 "voxels": set(comp),
                 "orig_voxels": set(comp),
-                "stem_cells": {},      # voxel -> depth int (for Mechanism 1 tenon)
-                "tenon_axis": None,    # outward unit axis +n
+                "stem_cells": {},       # voxel -> depth int (for Mechanism 1a tenon)
+                "tenon_axis": None,     # outward unit axis +n
+                "blind_mortises": {},   # p0 -> {axis, depth_mm, m_u, m_v} (Mechanism 1b parent)
+                "blind_tenons": {},     # p0 -> {axis, depth_mm, t_len, ins_u, ins_v} (Mechanism 1b child)
                 "parent_idx": None,
                 "attach_axis": None,
                 "explode_dir": [0.0, 0.0, 0.0],
                 "connectors": [],
-                "pending_collar_joints": [],
             })
 
     regions.sort(key=lambda r: (-len(r["voxels"]), r["color"], min(r["voxels"])))
 
+    # Protect extra_joints keep-out voxel volumes from Mechanism 1 carving
+    protected_joint_voxels: set[tuple[int, int, int]] = set()
+    used_blind_voxels: set[tuple[int, int, int]] = set()
+    collar_joint_pairs: list[dict[str, Any]] = []
+
+    if extra_joints:
+        for ej in extra_joints:
+            axis_raw = ej.get("axis", [0.0, 0.0, 1.0])
+            axis_card = _snap_axis_to_cardinal(axis_raw)
+            neg = _OPPOSITE_DIR[axis_card]
+            c_mm = _resolve_ej_center_mm(ej, S, origin, axis_nodes_mm, axis_card)
+            if c_mm is None:
+                continue
+            j_tol = float(ej.get("clearance_mm", tol))
+            req_r = float(ej.get("peg_radius_mm") if ej.get("peg_radius_mm") is not None else min(2.8, 0.65 * S))
+            req_d = float(ej.get("peg_length_mm") if ej.get("peg_length_mm") is not None else min(4.5, 1.8 * S)) + max(0.9, 0.30 * S) + 0.4
+            tang_pad = req_r + j_tol + 0.65
+            t1, t2, _nn = _basis_from_normal(axis_card)
+            ax_i = 0 if neg[0] != 0 else (1 if neg[1] != 0 else 2)
+            ax_s = neg[ax_i]
+            u_i, v_i = [k for k in range(3) if k != ax_i]
+            c_ax = c_mm[ax_i]
+            for vx, vy, vz in all_occ:
+                x0, x1 = _cell_span(0, vx, S, origin, axis_nodes_mm)
+                y0, y1 = _cell_span(1, vy, S, origin, axis_nodes_mm)
+                z0, z1 = _cell_span(2, vz, S, origin, axis_nodes_mm)
+                spans = ((x0, x1), (y0, y1), (z0, z1))
+                # Check axial overlap with [0, req_d] inward along neg from c_mm
+                alo, ahi = spans[ax_i]
+                if ax_s > 0:
+                    in_lo, in_hi = alo - c_ax, ahi - c_ax
+                else:
+                    in_lo, in_hi = c_ax - ahi, c_ax - alo
+                if in_hi < -0.05 or in_lo > req_d:
+                    continue
+                # Check tangential 2D overlap with [-tang_pad, +tang_pad]^2
+                # (project box corners relative to c_mm onto t1, t2)
+                us: list[float] = []
+                vs: list[float] = []
+                for bx in (x0, x1):
+                    for by in (y0, y1):
+                        for bz in (z0, z1):
+                            rel = (bx - c_mm[0], by - c_mm[1], bz - c_mm[2])
+                            us.append(_v_dot(rel, t1))
+                            vs.append(_v_dot(rel, t2))
+                if max(us) >= -tang_pad and min(us) <= tang_pad and max(vs) >= -tang_pad and min(vs) <= tang_pad:
+                    protected_joint_voxels.add((vx, vy, vz))
+
+    # Helpers for Mechanism 1a & 1b (reusable by Atomic Mechanism 2 fallback!)
+    def _can_blind_carve(p0: tuple[int, int, int], axis: tuple[int, int, int]) -> bool:
+        ax_i = 0 if axis[0] != 0 else (1 if axis[1] != 0 else 2)
+        u_i, v_i = [k for k in range(3) if k != ax_i]
+        u0, u1 = _cell_span(u_i, p0[u_i], S, origin, axis_nodes_mm)
+        v0, v1 = _cell_span(v_i, p0[v_i], S, origin, axis_nodes_mm)
+        a0, a1 = _cell_span(ax_i, p0[ax_i], S, origin, axis_nodes_mm)
+        min_lat = min(u1 - u0, v1 - v0)
+        ax_w = a1 - a0
+        return min_lat >= (2.0 * tol + 0.50) and ax_w >= 0.75
+
+    def _apply_blind_mortise_between(
+        pi: int,
+        ri: int,
+        axis: tuple[int, int, int],
+        contacts: list[tuple[int, int, int]],
+    ) -> bool:
+        parent = regions[pi]
+        child = regions[ri]
+        neg = _OPPOSITE_DIR[axis]
+        ax_i = 0 if axis[0] != 0 else (1 if axis[1] != 0 else 2)
+        u_i, v_i = [k for k in range(3) if k != ax_i]
+
+        # Prefer unprotected voxels; skip already-used blind voxels
+        cands: list[tuple[int, int, int]] = []
+        for cv in contacts:
+            p0 = (cv[0] + neg[0], cv[1] + neg[1], cv[2] + neg[2])
+            if p0 in parent["voxels"] and p0 not in used_blind_voxels and p0 not in protected_joint_voxels:
+                if _can_blind_carve(p0, axis):
+                    cands.append(p0)
+        if not cands:
+            for cv in contacts:
+                p0 = (cv[0] + neg[0], cv[1] + neg[1], cv[2] + neg[2])
+                if p0 in parent["voxels"] and p0 not in used_blind_voxels:
+                    if _can_blind_carve(p0, axis):
+                        cands.append(p0)
+        if not cands:
+            return False
+
+        selected = cands[: min(4, len(cands))]
+        max_depth = 0.0
+        for p0 in selected:
+            u0, u1 = _cell_span(u_i, p0[u_i], S, origin, axis_nodes_mm)
+            v0, v1 = _cell_span(v_i, p0[v_i], S, origin, axis_nodes_mm)
+            a0, a1 = _cell_span(ax_i, p0[ax_i], S, origin, axis_nodes_mm)
+            uw, vw, aw = u1 - u0, v1 - v0, a1 - a0
+            depth = 0.52 * aw
+            m_u = max(0.25, min(0.32 * uw, 0.5 * uw - tol - 0.20))
+            m_v = max(0.25, min(0.32 * vw, 0.5 * vw - tol - 0.20))
+            pocket_u = max(0.15, uw - 2.0 * m_u)
+            pocket_v = max(0.15, vw - 2.0 * m_v)
+            tol_u = min(tol, 0.28 * pocket_u)
+            tol_v = min(tol, 0.28 * pocket_v)
+            t_len = max(0.22, depth - min(0.18, 0.22 * depth))
+            parent["blind_mortises"][p0] = {
+                "axis": axis,
+                "depth_mm": depth,
+                "m_u": m_u,
+                "m_v": m_v,
+            }
+            child["blind_tenons"][p0] = {
+                "axis": axis,
+                "depth_mm": depth,
+                "t_len": t_len,
+                "ins_u": m_u + tol_u,
+                "ins_v": m_v + tol_v,
+            }
+            used_blind_voxels.add(p0)
+            max_depth = max(max_depth, t_len)
+
+        depth_mm = round(max_depth, 3)
+        child["connectors"].append({
+            "type": "tenon_mortise",
+            "role": "male",
+            "axis": [float(neg[0]), float(neg[1]), float(neg[2])],
+            "clearance_mm": round(tol, 4),
+            "depth_mm": depth_mm,
+            "voxel_count": len(selected),
+            "partner_part_index": pi,
+            "blind": True,
+        })
+        parent["connectors"].append({
+            "type": "tenon_mortise",
+            "role": "female",
+            "axis": [float(axis[0]), float(axis[1]), float(axis[2])],
+            "clearance_mm": round(tol, 4),
+            "depth_mm": depth_mm,
+            "voxel_count": len(selected),
+            "partner_part_index": ri,
+            "blind": True,
+        })
+        return True
+
+    def _apply_mechanism1_between(
+        pi: int,
+        ri: int,
+        axis: tuple[int, int, int],
+        contacts: list[tuple[int, int, int]],
+        unattached: list[int],
+        attached: list[int],
+    ) -> bool:
+        parent = regions[pi]
+        child = regions[ri]
+        neg = _OPPOSITE_DIR[axis]
+
+        # Track whether carving `remove_set` would starve any still-unattached child
+        def _would_starve(remove_set: set[tuple[int, int, int]]) -> bool:
+            if not unattached:
+                return False
+            new_pv = parent["voxels"] - remove_set
+            for rj in unattached:
+                rvj = regions[rj]["voxels"]
+                # Count rj's full-carvable contacts into attached regions before & after
+                before = 0
+                after = 0
+                for pk in attached:
+                    pkv = regions[pk]["voxels"]
+                    pkv_after = new_pv if pk == pi else pkv
+                    for d in _DIRS_6:
+                        nd = _OPPOSITE_DIR[d]
+                        for cvj in rvj:
+                            p0 = (cvj[0] + nd[0], cvj[1] + nd[1], cvj[2] + nd[2])
+                            pb = (p0[0] + nd[0], p0[1] + nd[1], p0[2] + nd[2])
+                            if p0 not in protected_joint_voxels and pb not in protected_joint_voxels:
+                                if p0 in pkv and pb in pkv:
+                                    before += 1
+                                if p0 in pkv_after and pb in pkv_after:
+                                    after += 1
+                if before > 0 and after == 0:
+                    return True
+            return False
+
+        carved_any = False
+        child_stem: dict[tuple[int, int, int], int] = {}
+        max_carve_d = 2 if S <= 2.6 else 1
+        deferred: list[tuple[tuple[int, int, int], int]] = []
+
+        for cv in contacts:
+            p0 = (cv[0] + neg[0], cv[1] + neg[1], cv[2] + neg[2])
+            if p0 not in parent["voxels"] or p0 in protected_joint_voxels:
+                continue
+            safe_d = 0
+            for d_try in range(max_carve_d, 0, -1):
+                chain = [(p0[0] + neg[0] * s, p0[1] + neg[1] * s, p0[2] + neg[2] * s) for s in range(d_try)]
+                backer = (p0[0] + neg[0] * d_try, p0[1] + neg[1] * d_try, p0[2] + neg[2] * d_try)
+                if (
+                    all(pv in parent["voxels"] and pv not in protected_joint_voxels for pv in chain)
+                    and backer in parent["voxels"]
+                ):
+                    if _would_starve(set(chain)):
+                        if d_try == 1:
+                            deferred.append((p0, 1))
+                        continue
+                    safe_d = d_try
+                    break
+            if safe_d == 0:
+                continue
+            to_remove = [(p0[0] + neg[0] * s, p0[1] + neg[1] * s, p0[2] + neg[2] * s) for s in range(safe_d)]
+            test_parent = parent["voxels"] - set(to_remove)
+            if len(test_parent) >= 1 and _is_6_connected(test_parent):
+                parent["voxels"] = test_parent
+                for s, tv in enumerate(to_remove):
+                    child_stem[tv] = s + 1
+                carved_any = True
+
+        # If starvation guard deferred everything and child has 0 carved cells, allow 1 safe cell
+        if not carved_any and deferred:
+            for p0, d_try in deferred:
+                chain = [(p0[0] + neg[0] * s, p0[1] + neg[1] * s, p0[2] + neg[2] * s) for s in range(d_try)]
+                backer = (p0[0] + neg[0] * d_try, p0[1] + neg[1] * d_try, p0[2] + neg[2] * d_try)
+                if (
+                    all(pv in parent["voxels"] and pv not in protected_joint_voxels for pv in chain)
+                    and backer in parent["voxels"]
+                ):
+                    test_parent = parent["voxels"] - set(chain)
+                    if len(test_parent) >= 1 and _is_6_connected(test_parent):
+                        parent["voxels"] = test_parent
+                        for s, tv in enumerate(chain):
+                            child_stem[tv] = s + 1
+                        carved_any = True
+                        break
+
+        if carved_any:
+            child["stem_cells"] = child_stem
+            child["tenon_axis"] = axis
+            ax_i = 0 if axis[0] != 0 else (1 if axis[1] != 0 else 2)
+            w_idxs = {tv[ax_i] for tv in child_stem}
+            raw_depth_mm = sum(
+                (_cell_span(ax_i, wi, S, origin, axis_nodes_mm)[1] - _cell_span(ax_i, wi, S, origin, axis_nodes_mm)[0])
+                for wi in w_idxs
+            )
+            deep_wi = min(w_idxs) if axis[ax_i] > 0 else max(w_idxs)
+            deep_span = _cell_span(ax_i, deep_wi, S, origin, axis_nodes_mm)
+            depth_mm = round(max(0.05, raw_depth_mm - min(0.25, 0.20 * (deep_span[1] - deep_span[0]))), 3)
+            child["connectors"].append({
+                "type": "tenon_mortise",
+                "role": "male",
+                "axis": [float(neg[0]), float(neg[1]), float(neg[2])],
+                "clearance_mm": round(tol, 4),
+                "depth_mm": depth_mm,
+                "voxel_count": len(child_stem),
+                "partner_part_index": pi,
+            })
+            parent["connectors"].append({
+                "type": "tenon_mortise",
+                "role": "female",
+                "axis": [float(axis[0]), float(axis[1]), float(axis[2])],
+                "clearance_mm": round(tol, 4),
+                "depth_mm": depth_mm,
+                "voxel_count": len(child_stem),
+                "partner_part_index": ri,
+            })
+            return True
+
+        # Mechanism 1b: sub-grid half-voxel blind mortise & clearance-inset tenon fallback
+        return _apply_blind_mortise_between(pi, ri, axis, contacts)
+
     # If single color/region, just return 1 part (still apply extra_joints if requested)
     if len(regions) > 1:
-        # Largest region is Core / Anchor
         attached_indices: list[int] = [0]
         remaining: list[int] = list(range(1, len(regions)))
+        priority = {
+            (0, 0, 1): 6,
+            (0, -1, 0): 5,
+            (0, 1, 0): 4,
+            (1, 0, 0): 3,
+            (-1, 0, 0): 2,
+            (0, 0, -1): 1,
+        }
 
-        # Attach regions iteratively in BFS order from largest core outward
+        # Carvable-aware BFS attachment from largest core outward
         while remaining:
             best_pair: tuple[int, int, tuple[int, int, int], list[tuple[int, int, int]]] | None = None
-            best_score = (-1, -1)
+            best_score = (-1, -1, -1, -1, -1, -1, -1)
             for ri in remaining:
                 rv = regions[ri]["voxels"]
                 for pi in attached_indices:
-                    pv = regions[pi]["orig_voxels"]
-                    pick = _pick_attachment_axis(rv, pv, all_occupied=all_occ)
-                    if pick is None:
-                        continue
-                    ax, contacts = pick
-                    sc = (len(contacts), len(pv))
-                    if sc > best_score:
-                        best_score = sc
-                        best_pair = (ri, pi, ax, contacts)
+                    pv_orig = regions[pi]["orig_voxels"]
+                    cur_pv = regions[pi]["voxels"]
+                    for d in _DIRS_6:
+                        contacts = _find_best_contact_patch(rv, pv_orig, d)
+                        if not contacts:
+                            continue
+                        nd = _OPPOSITE_DIR[d]
+                        full_unprot = 0
+                        blind_avail = 0
+                        for cv in contacts:
+                            p0 = (cv[0] + nd[0], cv[1] + nd[1], cv[2] + nd[2])
+                            pb = (p0[0] + nd[0], p0[1] + nd[1], p0[2] + nd[2])
+                            if p0 in cur_pv and p0 not in protected_joint_voxels:
+                                if pb in cur_pv:
+                                    full_unprot += 1
+                                if p0 not in used_blind_voxels and _can_blind_carve(p0, d):
+                                    blind_avail += 1
+                        exposed = sum(
+                            1 for cx, cy, cz in rv
+                            if (cx + d[0], cy + d[1], cz + d[2]) not in all_occ
+                        )
+                        has_open = 1 if exposed > 0 else 0
+                        sc = (
+                            1 if full_unprot > 0 else 0,
+                            1 if blind_avail > 0 else 0,
+                            has_open,
+                            full_unprot,
+                            exposed,
+                            len(contacts) * 2 + priority[d],
+                            len(cur_pv),
+                        )
+                        if sc > best_score:
+                            best_score = sc
+                            best_pair = (ri, pi, d, contacts)
+
             if best_pair is None:
-                # Disconnected floating island; mark relative to core
                 ri = remaining.pop(0)
                 attached_indices.append(ri)
                 continue
@@ -2369,7 +3064,6 @@ def separate_voxels_by_color_glue_free(
             parent = regions[pi]
             child["parent_idx"] = pi
             child["attach_axis"] = axis
-            # Explode outward along attachment axis (plus parent's explode_dir!)
             pe = parent["explode_dir"]
             step_mm = max(14.0, S * 5.0)
             child["explode_dir"] = [
@@ -2378,11 +3072,9 @@ def separate_voxels_by_color_glue_free(
                 pe[2] + axis[2] * step_mm,
             ]
 
-            # Decide Mechanism 1 (Inward Pixel Mortise & Tenon) vs Mechanism 2 (Collar Snap-Peg / Dovetail)
             neg = _OPPOSITE_DIR[axis]
             is_dovetail_forced = connector_type == "dovetail"
 
-            # Measure physical contact rectangle dimensions & backing depth along +axis / -axis
             anchor_vox, rect_w, rect_h, _rect_center_vox = _find_largest_contact_rectangle(contacts, axis)
             ax_idx = 0 if axis[0] != 0 else (1 if axis[1] != 0 else 2)
             ax_sign = axis[ax_idx]
@@ -2407,122 +3099,92 @@ def separate_voxels_by_color_glue_free(
             child_depth_probe = _measure_voxel_backing_depth(child["voxels"], S, origin, c_mm_probe, axis, axis_nodes_mm=axis_nodes_mm)
             parent_depth_probe = _measure_voxel_backing_depth(parent["voxels"], S, origin, c_mm_probe, neg, axis_nodes_mm=axis_nodes_mm)
 
+            min_wall = max(0.8, 0.30 * S)
+            # Female socket lives in child and reaches len_pair + 0.35 mm inward
+            avail_len = min(6.0, child_depth_probe - min_wall - 0.35)
+            if is_dovetail_forced:
+                max_r_female = (0.5 * min_rect_mm - 0.32 - tol - 0.25) / 1.22
+            else:
+                max_r_female = 0.5 * min_rect_mm - 0.32 - tol - 0.42
+            r_pair = min(3.0, max(1.05, 0.28 * min_rect_mm), max_r_female)
+
             use_collar = False
-            if is_dovetail_forced and rect_w * rect_h >= 1 and min_rect_mm >= 3.2 and child_depth_probe >= 1.8 * S and parent_depth_probe >= 1.8 * S:
-                use_collar = True
-            elif connector_type == "snap_peg" and rect_w * rect_h >= 4 and min_rect_mm >= 4.5 and child_depth_probe >= 1.8 * S and parent_depth_probe >= 1.8 * S:
-                use_collar = True
-            elif (
-                connector_type == "auto"
-                and len(child["orig_voxels"]) >= 12
-                and min_rect_mm >= 6.0
-                and rect_w * rect_h >= 4
-                and child_depth_probe >= 1.8 * S
-                and parent_depth_probe >= 1.8 * S
+            if (
+                parent_depth_probe >= max(1.2, 0.8 * S)
+                and avail_len >= 1.5
+                and r_pair >= 0.85
             ):
-                use_collar = True
+                if is_dovetail_forced and rect_w * rect_h >= 1 and min_rect_mm >= 3.2:
+                    use_collar = True
+                elif connector_type == "snap_peg" and rect_w * rect_h >= 4 and min_rect_mm >= 4.5:
+                    use_collar = True
+                elif (
+                    connector_type == "auto"
+                    and len(child["orig_voxels"]) >= 12
+                    and min_rect_mm >= 6.0
+                    and rect_w * rect_h >= 4
+                    and child_depth_probe >= 1.8 * S
+                    and parent_depth_probe >= 1.8 * S
+                ):
+                    use_collar = True
 
             if use_collar:
-                # Measure backing depth on both child and parent
-                c_mm = c_mm_probe
-                parent_depth = parent_depth_probe
-                child_depth = child_depth_probe
-                min_wall = max(0.8, 0.30 * S)
-                avail_len = min(parent_depth - min_wall - 0.35, 6.0)
-                if avail_len >= 1.2:
-                    r_m = min(3.0, max(1.2, 0.28 * min_rect_mm))
-                    if connector_type == "dovetail":
-                        r_m = min(r_m, (0.38 * min_rect_mm))
-                    # Parent gets male peg/rail pointing +axis; child gets female socket/slot pointing -axis
-                    # (Or if parent is smaller, still keep male on parent/anchor for stability)
-                    ctype_eff = "dovetail" if connector_type == "dovetail" else "snap_peg"
-                    parent["pending_collar_joints"].append({
-                        "role": "male",
-                        "axis": axis,
-                        "center_mm": c_mm,
-                        "patch_max_uv": (rect_w_mm, rect_h_mm),
-                        "connector_type": ctype_eff,
-                        "r_m": r_m,
-                        "length_mm": min(avail_len, max(1.5, min(6.0, child_depth - 0.2))),
-                        "name": f"Joint {pi+1}->{ri+1}",
-                    })
-                    child["pending_collar_joints"].append({
-                        "role": "female",
-                        "axis": neg,
-                        "center_mm": c_mm,
-                        "patch_max_uv": (rect_w_mm, rect_h_mm),
-                        "connector_type": ctype_eff,
-                        "r_m": r_m,
-                        "length_mm": min(avail_len, max(1.5, min(6.0, child_depth - 0.2))),
-                        "name": f"Joint {pi+1}->{ri+1}",
-                    })
-                    continue
+                ctype_eff = "dovetail" if is_dovetail_forced else "snap_peg"
+                # Protect BOTH parent's collar patch voxels AND child's female socket interior
+                # so later children never carve a mortise hole behind/through either side!
+                for du in range(rect_w):
+                    for dv in range(rect_h):
+                        pv_c = [0, 0, 0]
+                        pv_c[ax_idx] = anchor_vox[ax_idx] + neg[ax_idx]
+                        pv_c[u_idx] = anchor_vox[u_idx] + du
+                        pv_c[v_idx] = anchor_vox[v_idx] + dv
+                        protected_joint_voxels.add((pv_c[0], pv_c[1], pv_c[2]))
+                sock_d_keep = avail_len + 0.35 + min_wall + 0.4
+                sock_pad = r_pair + tol + 0.65
+                t1_c, t2_c, _ = _basis_from_normal(axis)
+                for vx, vy, vz in child["voxels"]:
+                    x0, x1 = _cell_span(0, vx, S, origin, axis_nodes_mm)
+                    y0, y1 = _cell_span(1, vy, S, origin, axis_nodes_mm)
+                    z0, z1 = _cell_span(2, vz, S, origin, axis_nodes_mm)
+                    spans = ((x0, x1), (y0, y1), (z0, z1))
+                    alo, ahi = spans[ax_i := ax_idx]
+                    in_lo, in_hi = (alo - c_mm_probe[ax_i], ahi - c_mm_probe[ax_i]) if ax_sign > 0 else (c_mm_probe[ax_i] - ahi, c_mm_probe[ax_i] - alo)
+                    if in_hi < -0.05 or in_lo > sock_d_keep:
+                        continue
+                    us_k = [_v_dot((bx - c_mm_probe[0], by - c_mm_probe[1], bz - c_mm_probe[2]), t1_c) for bx in (x0, x1) for by in (y0, y1) for bz in (z0, z1)]
+                    vs_k = [_v_dot((bx - c_mm_probe[0], by - c_mm_probe[1], bz - c_mm_probe[2]), t2_c) for bx in (x0, x1) for by in (y0, y1) for bz in (z0, z1)]
+                    if max(us_k) >= -sock_pad and min(us_k) <= sock_pad and max(vs_k) >= -sock_pad and min(vs_k) <= sock_pad:
+                        protected_joint_voxels.add((vx, vy, vz))
 
-            # Mechanism 1: Inward Pixel Mortise & Clearance-Inset Tenon Plugs
-            # Carve D = 1 or 2 voxels deep from parent keeping >= 1 solid backing voxel!
-            carved_any = False
-            child_stem: dict[tuple[int, int, int], int] = {}
-            max_carve_d = 2 if S <= 2.6 else 1
-            for cv in contacts:
-                # Candidate parent voxel directly behind cv along -axis
-                p0 = (cv[0] + neg[0], cv[1] + neg[1], cv[2] + neg[2])
-                if p0 not in parent["voxels"]:
-                    continue
-                # Determine safe carve depth leaving >= 1 solid backing voxel in parent
-                safe_d = 0
-                for d_try in range(max_carve_d, 0, -1):
-                    chain = [(p0[0] + neg[0] * s, p0[1] + neg[1] * s, p0[2] + neg[2] * s) for s in range(d_try)]
-                    backer = (p0[0] + neg[0] * d_try, p0[1] + neg[1] * d_try, p0[2] + neg[2] * d_try)
-                    if all(pv in parent["voxels"] for pv in chain) and backer in parent["voxels"]:
-                        safe_d = d_try
-                        break
-                if safe_d == 0:
-                    continue
-                to_remove = [(p0[0] + neg[0] * s, p0[1] + neg[1] * s, p0[2] + neg[2] * s) for s in range(safe_d)]
-                test_parent = parent["voxels"] - set(to_remove)
-                # Ensure parent remains 6-connected and non-empty
-                if len(test_parent) >= 1 and _is_6_connected(test_parent):
-                    parent["voxels"] = test_parent
-                    for s, tv in enumerate(to_remove):
-                        child_stem[tv] = s + 1
-                    carved_any = True
-
-            if carved_any:
-                child["stem_cells"] = child_stem
-                child["tenon_axis"] = axis
-                ax_i = 0 if axis[0] != 0 else (1 if axis[1] != 0 else 2)
-                w_idxs = {tv[ax_i] for tv in child_stem}
-                raw_depth_mm = sum(
-                    (_cell_span(ax_i, wi, S, origin, axis_nodes_mm)[1] - _cell_span(ax_i, wi, S, origin, axis_nodes_mm)[0])
-                    for wi in w_idxs
-                )
-                deep_wi = min(w_idxs) if axis[ax_i] > 0 else max(w_idxs)
-                deep_span = _cell_span(ax_i, deep_wi, S, origin, axis_nodes_mm)
-                depth_mm = round(max(0.05, raw_depth_mm - min(0.25, 0.20 * (deep_span[1] - deep_span[0]))), 3)
-                child["connectors"].append({
-                    "type": "tenon_mortise",
-                    "role": "male",
-                    "axis": [float(neg[0]), float(neg[1]), float(neg[2])],
-                    "clearance_mm": round(tol, 4),
-                    "depth_mm": depth_mm,
-                    "voxel_count": len(child_stem),
-                    "partner_part_index": pi,
+                collar_joint_pairs.append({
+                    "pi": pi,
+                    "ri": ri,
+                    "axis": axis,
+                    "neg": neg,
+                    "contacts": contacts,
+                    "center_mm": c_mm_probe,
+                    "patch_max_uv": (rect_w_mm, rect_h_mm),
+                    "connector_type": ctype_eff,
+                    "r_pair": r_pair,
+                    "len_pair": avail_len,
+                    "name": f"Joint {pi + 1}->{ri + 1}",
                 })
-                parent["connectors"].append({
-                    "type": "tenon_mortise",
-                    "role": "female",
-                    "axis": [float(axis[0]), float(axis[1]), float(axis[2])],
-                    "clearance_mm": round(tol, 4),
-                    "depth_mm": depth_mm,
-                    "voxel_count": len(child_stem),
-                    "partner_part_index": ri,
-                })
+                continue
 
-    # Step 4: Build actual watertight meshes for every region
-    region_meshes: list[tuple[list[list[float]], list[list[int]]]] = []
-    for reg in regions:
+            _apply_mechanism1_between(pi, ri, axis, contacts, remaining, attached_indices)
+
+    def _mesh_region(reg: dict[str, Any]) -> tuple[list[list[float]], list[list[int]]]:
+        if reg["blind_mortises"] or reg["blind_tenons"]:
+            return _mesh_region_blind_subgrid(
+                reg["voxels"],
+                reg["blind_mortises"],
+                reg["blind_tenons"],
+                S,
+                origin,
+                axis_nodes_mm=axis_nodes_mm,
+            )
         if reg["stem_cells"] and reg["tenon_axis"] is not None:
-            v, t = _mesh_subgrid_tenon_child(
+            return _mesh_subgrid_tenon_child(
                 reg["voxels"],
                 reg["stem_cells"],
                 reg["tenon_axis"],
@@ -2531,38 +3193,139 @@ def separate_voxels_by_color_glue_free(
                 tol,
                 axis_nodes_mm=axis_nodes_mm,
             )
-        else:
-            v, t = _mesh_uniform_voxels(
-                reg["voxels"],
-                S,
-                origin,
-                axis_nodes_mm=axis_nodes_mm,
-            )
-        region_meshes.append((v, t))
+        return _mesh_uniform_voxels(
+            reg["voxels"],
+            S,
+            origin,
+            axis_nodes_mm=axis_nodes_mm,
+        )
 
-    # Step 4b: Stitch Mechanism 2 pending block-to-block collar joints
-    for ri, reg in enumerate(regions):
-        if not reg["pending_collar_joints"]:
-            continue
-        verts, tris = region_meshes[ri]
-        for j in reg["pending_collar_joints"]:
-            res = _stitch_planar_connector(
-                verts,
-                tris,
-                normal=j["axis"],
-                center_mm=j["center_mm"],
-                role=j["role"],
-                connector_type=j["connector_type"],
-                clearance_mm=tol,
-                r_m=j["r_m"],
-                length_mm=j["length_mm"],
-                patch_max_uv=j.get("patch_max_uv"),
+    # Step 4: Build actual watertight meshes for every region
+    region_meshes: list[tuple[list[list[float]], list[list[int]]]] = [_mesh_region(reg) for reg in regions]
+
+    def _min_backing_depth_safe(
+        reg_voxels: set[tuple[int, int, int]],
+        verts_m: list[list[float]],
+        tris_m: list[list[int]],
+        center_pt: tuple[float, float, float],
+        inward_card: tuple[int, int, int],
+        probe_r: float,
+    ) -> float:
+        """Minimum solid backing depth across center + 4 rim offsets, checked against BOTH voxels and live mesh."""
+        t1_p, t2_p, _ = _basis_from_normal(inward_card)
+        in_f = (float(inward_card[0]), float(inward_card[1]), float(inward_card[2]))
+        offsets = [(0.0, 0.0)]
+        if probe_r > 0.25:
+            ro = 0.72 * probe_r
+            offsets.extend([(ro, 0.0), (-ro, 0.0), (0.0, ro), (0.0, -ro)])
+        best_d = float("inf")
+        for ou, ov in offsets:
+            pt = (
+                center_pt[0] + t1_p[0] * ou + t2_p[0] * ov,
+                center_pt[1] + t1_p[1] * ou + t2_p[1] * ov,
+                center_pt[2] + t1_p[2] * ou + t2_p[2] * ov,
             )
-            if res is not None:
-                verts, tris, meta = res
-                meta["name"] = j.get("name", "Snap Joint")
-                reg["connectors"].append(meta)
-        region_meshes[ri] = (verts, tris)
+            vd = _measure_voxel_backing_depth(reg_voxels, S, origin, pt, inward_card, axis_nodes_mm=axis_nodes_mm)
+            md = _measure_mesh_backing_depth(verts_m, tris_m, pt, in_f)
+            if vd > 0.05 and md > 0.05:
+                d_here = min(vd, md)
+            else:
+                d_here = max(vd, md)
+            if d_here < best_d:
+                best_d = d_here
+        return 0.0 if best_d == float("inf") else best_d
+
+    # Step 4b: Atomic paired Mechanism 2 collar joints (re-clamped against FINAL carved meshes
+    # AND opposing extra_joints reservations so inter-limb sockets always get full depth!)
+    ej_reservations: list[tuple[tuple[float, float, float], tuple[int, int, int], float, float]] = []
+    if extra_joints:
+        for ej in extra_joints:
+            ej_role = str(ej.get("role", "male")).lower()
+            if ej_role != "female":
+                continue
+            ej_ax = _snap_axis_to_cardinal(ej.get("axis", [0.0, 0.0, 1.0]))
+            ej_c = _resolve_ej_center_mm(ej, S, origin, axis_nodes_mm, ej_ax)
+            if ej_c is None:
+                continue
+            ej_r = float(ej.get("peg_radius_mm") if ej.get("peg_radius_mm") is not None else min(2.8, 0.65 * S))
+            ej_tol = float(ej.get("clearance_mm", tol))
+            ej_l = float(ej.get("peg_length_mm") if ej.get("peg_length_mm") is not None else min(4.5, 1.8 * S))
+            ej_keep_d = ej_l + 0.35 + max(0.9, 0.30 * S) + 0.35
+            ej_reservations.append((ej_c, _OPPOSITE_DIR[ej_ax], ej_r + ej_tol + 0.65, ej_keep_d))
+
+    for pair in collar_joint_pairs:
+        pi, ri = pair["pi"], pair["ri"]
+        pv, pt = region_meshes[pi]
+        cv, ct = region_meshes[ri]
+
+        # Re-measure real backing depths AFTER all Mechanism 1 carvings and prior collar stitches
+        min_wall_pair = max(0.8, 0.30 * S)
+        probe_r_f = pair["r_pair"] + tol + (0.18 if pair["connector_type"] == "snap_peg" else 0.0)
+        final_c_depth = _min_backing_depth_safe(regions[ri]["voxels"], cv, ct, pair["center_mm"], pair["axis"], probe_r_f)
+        # Honor any opposing female extra_joint reservation inside child so Step 4b never eats its floor
+        p_ax = pair["axis"]
+        ax_k = 0 if p_ax[0] != 0 else (1 if p_ax[1] != 0 else 2)
+        p_sign = p_ax[ax_k]
+        t1_pr, t2_pr, _ = _basis_from_normal(p_ax)
+        for ej_c, ej_in, ej_pad, ej_keep_d in ej_reservations:
+            if ej_in == pair["neg"]:
+                rel_c = _v_sub(ej_c, pair["center_mm"])
+                du_c = abs(_v_dot(rel_c, t1_pr))
+                dv_c = abs(_v_dot(rel_c, t2_pr))
+                if du_c <= (probe_r_f + ej_pad) and dv_c <= (probe_r_f + ej_pad):
+                    span_dist = (ej_c[ax_k] - pair["center_mm"][ax_k]) * p_sign
+                    if 0.0 < span_dist < 40.0:
+                        allowed_by_ej = span_dist - ej_keep_d
+                        if allowed_by_ej < final_c_depth:
+                            final_c_depth = max(0.0, allowed_by_ej)
+
+        final_p_depth = _min_backing_depth_safe(regions[pi]["voxels"], pv, pt, pair["center_mm"], pair["neg"], pair["r_pair"])
+        len_pair = min(float(pair["len_pair"]), final_c_depth - min_wall_pair - 0.35)
+
+        m_res = None
+        f_res = None
+        if final_p_depth >= max(1.0, 0.4 * S) and len_pair >= 1.5:
+            m_res = _stitch_planar_connector(
+                pv,
+                pt,
+                normal=pair["axis"],
+                center_mm=pair["center_mm"],
+                role="male",
+                connector_type=pair["connector_type"],
+                clearance_mm=tol,
+                r_m=pair["r_pair"],
+                length_mm=len_pair,
+                patch_max_uv=pair["patch_max_uv"],
+                exact_r_m=True,
+            )
+            if m_res is not None:
+                f_res = _stitch_planar_connector(
+                    cv,
+                    ct,
+                    normal=pair["neg"],
+                    center_mm=pair["center_mm"],
+                    role="female",
+                    connector_type=pair["connector_type"],
+                    clearance_mm=tol,
+                    r_m=pair["r_pair"],
+                    length_mm=len_pair,
+                    patch_max_uv=pair["patch_max_uv"],
+                    exact_r_m=True,
+                )
+        if m_res is not None and f_res is not None:
+            mv, mt, m_meta = m_res
+            fv, ft, f_meta = f_res
+            m_meta["name"] = pair["name"]
+            f_meta["name"] = pair["name"]
+            region_meshes[pi] = (mv, mt)
+            region_meshes[ri] = (fv, ft)
+            regions[pi]["connectors"].append(m_meta)
+            regions[ri]["connectors"].append(f_meta)
+        else:
+            # Atomic rollback & fallback to Mechanism 1a / 1b
+            _apply_mechanism1_between(pi, ri, pair["axis"], pair["contacts"], [], list(range(len(regions))))
+            region_meshes[pi] = _mesh_region(regions[pi])
+            region_meshes[ri] = _mesh_region(regions[ri])
 
     # Step 4c: Apply caller-specified extra_joints (e.g., Minecraft neck/shoulder/hip joints)
     if extra_joints:
@@ -2579,22 +3342,7 @@ def separate_voxels_by_color_glue_free(
             j_tol = float(ej.get("clearance_mm", tol))
             j_name = str(ej.get("name", "Extra Joint"))
 
-            # Resolve center_mm from either center_mm or target_voxel_face
-            c_mm: tuple[float, float, float] | None = None
-            if ej.get("center_mm") is not None:
-                cm = ej["center_mm"]
-                c_mm = (float(cm[0]), float(cm[1]), float(cm[2]))
-            elif ej.get("target_voxel_face") is not None:
-                tvf = ej["target_voxel_face"]
-                vx, vy, vz = tvf["voxel"]
-                fn = _snap_axis_to_cardinal(tvf.get("normal", axis_card))
-                xs0, xs1 = _cell_span(0, int(vx), S, origin, axis_nodes_mm)
-                ys0, ys1 = _cell_span(1, int(vy), S, origin, axis_nodes_mm)
-                zs0, zs1 = _cell_span(2, int(vz), S, origin, axis_nodes_mm)
-                cx_mm = xs1 if fn[0] > 0 else (xs0 if fn[0] < 0 else 0.5 * (xs0 + xs1))
-                cy_mm = ys1 if fn[1] > 0 else (ys0 if fn[1] < 0 else 0.5 * (ys0 + ys1))
-                cz_mm = zs1 if fn[2] > 0 else (zs0 if fn[2] < 0 else 0.5 * (zs0 + zs1))
-                c_mm = (cx_mm, cy_mm, cz_mm)
+            c_mm = _resolve_ej_center_mm(ej, S, origin, axis_nodes_mm, axis_card)
             if c_mm is None:
                 continue
 
@@ -2603,7 +3351,6 @@ def separate_voxels_by_color_glue_free(
             best_dist = float("inf")
             neg = _OPPOSITE_DIR[axis_card]
             for ri, reg in enumerate(regions):
-                # Check mesh face proximity
                 verts, tris = region_meshes[ri]
                 for a, b, c in tris:
                     va, vb, vc = verts[a], verts[b], verts[c]
@@ -2630,12 +3377,17 @@ def separate_voxels_by_color_glue_free(
             patch_sz = ej.get("patch_size_mm")
             patch_uv = (float(patch_sz[0]), float(patch_sz[1])) if patch_sz else None
 
-            # Estimate backing depth inside this region along -axis
-            back_d = _measure_voxel_backing_depth(
-                reg["voxels"], S, origin, c_mm, neg, axis_nodes_mm=axis_nodes_mm
-            )
-            if back_d < 0.5:
-                back_d = _measure_mesh_backing_depth(verts, tris, c_mm, (-ax_unit[0], -ax_unit[1], -ax_unit[2]))
+            req_rad = ej.get("peg_radius_mm")
+            explicit_rad = req_rad is not None
+            if explicit_rad:
+                j_rad = float(req_rad)
+            elif patch_uv is not None:
+                j_rad = min(3.0, max(1.2, 0.28 * min(patch_uv[0], patch_uv[1])))
+            else:
+                j_rad = min(2.8, max(1.2, 0.65 * S))
+
+            probe_r_ej = j_rad + (j_tol + 0.18 if role == "female" else 0.0)
+            back_d = _min_backing_depth_safe(reg["voxels"], verts, tris, c_mm, neg, probe_r_ej)
 
             min_wall = max(0.9, 0.30 * S)
             max_len = max(1.2, min(6.0, back_d - min_wall - (0.35 if role == "female" else 0.0)))
@@ -2643,14 +3395,6 @@ def separate_voxels_by_color_glue_free(
             j_len = min(float(req_len), max_len) if req_len is not None else min(4.5, max_len)
             if j_len < 0.9:
                 j_len = max(0.9, back_d - 0.7)
-
-            req_rad = ej.get("peg_radius_mm")
-            if req_rad is not None:
-                j_rad = float(req_rad)
-            elif patch_uv is not None:
-                j_rad = min(3.0, max(1.2, 0.28 * min(patch_uv[0], patch_uv[1])))
-            else:
-                j_rad = min(2.8, max(1.2, 0.65 * S))
 
             res = _stitch_planar_connector(
                 verts,
@@ -2663,7 +3407,22 @@ def separate_voxels_by_color_glue_free(
                 r_m=j_rad,
                 length_mm=j_len,
                 patch_max_uv=patch_uv,
+                exact_r_m=explicit_rad,
             )
+            if res is None and explicit_rad:
+                res = _stitch_planar_connector(
+                    verts,
+                    tris,
+                    normal=ax_unit,
+                    center_mm=c_mm,
+                    role=role,
+                    connector_type=j_ctype,
+                    clearance_mm=j_tol,
+                    r_m=j_rad,
+                    length_mm=j_len,
+                    patch_max_uv=patch_uv,
+                    exact_r_m=False,
+                )
             if res is not None:
                 verts, tris, meta = res
                 meta["name"] = j_name

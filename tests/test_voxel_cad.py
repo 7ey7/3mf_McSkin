@@ -473,6 +473,152 @@ class TestVoxelCAD(unittest.TestCase):
                 axis_nodes_mm=bad_nodes,
             )
 
+    def test_two_tone_vertical_leg_surface_bfs_fill(self) -> None:
+        # (a) 4x4x12 leg: white lower shoes (z=0..4), black upper pants (z=5..11)
+        grid: dict[tuple[int, int, int], str] = {}
+        for x in range(4):
+            for y in range(4):
+                for z in range(12):
+                    grid[(x, y, z)] = "#FFFFFF" if z <= 4 else "#181A1E"
+        # Inject hidden interior noise to prove surface-BFS overwrites interior cleanly
+        grid[(1, 1, 2)] = "#181A1E"
+        grid[(2, 2, 8)] = "#FFFFFF"
+        res = voxel_cad.separate_voxels_by_color_glue_free(
+            grid, voxel_size_mm=2.5, clearance_mm=0.20, connector_type="auto", group_name="TwoToneLeg"
+        )
+        self.assertEqual(len(res["assembled_parts"]), 2)
+        males = [c for c in res["connectors_summary"] if c["role"] == "male"]
+        females = [c for c in res["connectors_summary"] if c["role"] == "female"]
+        self.assertEqual(len(males), 1)
+        self.assertEqual(len(females), 1)
+        self.assertEqual(males[0]["type"], "snap_peg")
+        for p in res["assembled_parts"]:
+            self._assert_part_manifold(p, f"twotone:{p['part_id']}")
+        self._assert_print_bed_valid(res["print_bed_parts"], "twotone_bed")
+
+    def test_stacked_outer_relief_uband_stripes_all_connected(self) -> None:
+        # (b) Orange arm core (x=0..2, y=-2..1, z=0..11) with 0.40x outer-relief black/red/yellow U-bands
+        S = 2.5
+        t_r = 0.40 * S
+        grid: dict[tuple[int, int, int], str] = {}
+        for x in range(3):
+            for y in range(-2, 2):
+                for z in range(12):
+                    grid[(x, y, z)] = "#FF5F08"
+        # Flush armband stripes on base outer shell AND 0.40x U-band relief wrapping outer x=3 and front/back y=-3,2
+        for z, col in ((5, "#181A1E"), (6, "#FF0000"), (7, "#FFCD00")):
+            for y in range(-2, 2):
+                grid[(3, y, z)] = col
+            for x in range(4):
+                grid[(x, -3, z)] = col
+                grid[(x, 2, z)] = col
+        x_map = {i: (i * S, (i + 1) * S) for i in range(3)}
+        x_map[3] = (3 * S, 3 * S + t_r)
+        y_map = {i: (i * S, (i + 1) * S) for i in range(-2, 2)}
+        y_map[-3] = (-2 * S - t_r, -2 * S)
+        y_map[2] = (2 * S, 2 * S + t_r)
+        z_map = {i: (i * S, (i + 1) * S) for i in range(12)}
+        res = voxel_cad.separate_voxels_by_color_glue_free(
+            grid,
+            voxel_size_mm=S,
+            clearance_mm=0.20,
+            connector_type="auto",
+            group_name="ArmBands",
+            axis_nodes_mm=(x_map, y_map, z_map),
+        )
+        self.assertEqual(len(res["assembled_parts"]), 4)
+        for p in res["assembled_parts"]:
+            self.assertGreaterEqual(len(p["connectors"]), 1, f"unattached part {p['name']}")
+            self._assert_part_manifold(p, f"armband:{p['part_id']}")
+        males = sum(1 for c in res["connectors_summary"] if c["role"] == "male")
+        females = sum(1 for c in res["connectors_summary"] if c["role"] == "female")
+        self.assertEqual(males, females)
+        self._assert_print_bed_valid(res["print_bed_parts"], "armband_bed")
+
+    def test_two_voxel_cap_no_back_wall_punch_through(self) -> None:
+        # (c) Solid 4x4x6 core topped by a 2-voxel-thick (5.0 mm) contrasting cap
+        S = 2.5
+        grid: dict[tuple[int, int, int], str] = {}
+        for x in range(4):
+            for y in range(4):
+                for z in range(6):
+                    grid[(x, y, z)] = "#FF5F08"
+                for z in range(6, 8):
+                    grid[(x, y, z)] = "#2E8B57"
+        res = voxel_cad.separate_voxels_by_color_glue_free(
+            grid, voxel_size_mm=S, clearance_mm=0.20, connector_type="snap_peg", group_name="TwoVoxCap"
+        )
+        self.assertEqual(len(res["assembled_parts"]), 2)
+        for p in res["assembled_parts"]:
+            self._assert_part_manifold(p, f"cap:{p['part_id']}")
+            self.assertGreaterEqual(len(p["connectors"]), 1)
+            # No female socket may exceed (5.0 mm - min_wall) and punch through the outer cap face
+            for c in p["connectors"]:
+                if c["role"] == "female" and c["type"] == "snap_peg":
+                    self.assertLess(c["length_mm"], 5.0 - 0.5)
+        self._assert_print_bed_valid(res["print_bed_parts"], "cap_bed")
+
+    def test_extra_joint_with_front_drawstring_mortises(self) -> None:
+        # (d) Torso block (x=-4..3, y=-2..1, z=12..23) with front black drawstring inlays reaching z=23
+        S = 2.5
+        grid: dict[tuple[int, int, int], str] = {}
+        for x in range(-4, 4):
+            for y in range(-2, 2):
+                for z in range(12, 24):
+                    grid[(x, y, z)] = "#FF5F08"
+        # Two front drawstrings reaching right up to the neck deck z=23
+        for z in range(17, 24):
+            grid[(-2, -2, z)] = "#181A1E"
+            grid[(1, -2, z)] = "#181A1E"
+        extra = [
+            {
+                "name": "Neck Joint",
+                "role": "male",
+                "axis": [0, 0, 1],
+                "center_mm": [0.0, 0.0, 24.0 * S],
+                "patch_size_mm": [10.0, 8.0],
+                "connector_type": "snap_peg",
+                "peg_radius_mm": 1.4,
+                "peg_length_mm": 3.5,
+            }
+        ]
+        res = voxel_cad.separate_voxels_by_color_glue_free(
+            grid,
+            voxel_size_mm=S,
+            clearance_mm=0.20,
+            connector_type="auto",
+            group_name="DrawstringTorso",
+            extra_joints=extra,
+        )
+        neck = [c for c in res["connectors_summary"] if c.get("name") == "Neck Joint"]
+        self.assertEqual(len(neck), 1, f"Neck Joint missing: {res['connectors_summary']}")
+        for p in res["assembled_parts"]:
+            self.assertGreaterEqual(len(p["connectors"]), 1, f"unattached part {p['name']}")
+            self._assert_part_manifold(p, f"drawstring:{p['part_id']}")
+        self._assert_print_bed_valid(res["print_bed_parts"], "drawstring_bed")
+
+    def test_one_voxel_thick_parent_blind_mortise_fallback(self) -> None:
+        # (e) 1-voxel-thick 5x5 plate with a contrasting 1x1 inlay on top -> must use blind mortise
+        S = 3.0
+        grid: dict[tuple[int, int, int], str] = {}
+        for x in range(5):
+            for y in range(5):
+                grid[(x, y, 0)] = "#3A3F47"
+        grid[(2, 2, 1)] = "#D63031"
+        res = voxel_cad.separate_voxels_by_color_glue_free(
+            grid, voxel_size_mm=S, clearance_mm=0.20, connector_type="auto", group_name="BlindPlate"
+        )
+        self.assertEqual(len(res["assembled_parts"]), 2)
+        for p in res["assembled_parts"]:
+            self.assertGreaterEqual(len(p["connectors"]), 1, f"unattached part {p['name']}")
+            self._assert_part_manifold(p, f"blind:{p['part_id']}")
+        males = [c for c in res["connectors_summary"] if c["role"] == "male"]
+        females = [c for c in res["connectors_summary"] if c["role"] == "female"]
+        self.assertEqual(len(males), 1)
+        self.assertEqual(len(females), 1)
+        self.assertEqual(males[0]["type"], "tenon_mortise")
+        self._assert_print_bed_valid(res["print_bed_parts"], "blind_bed")
+
 
 if __name__ == "__main__":
     unittest.main()

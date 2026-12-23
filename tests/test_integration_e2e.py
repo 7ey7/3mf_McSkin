@@ -1255,5 +1255,307 @@ class TestStaticAssetsOffline(unittest.TestCase):
         self.assertIn("gl.bindBuffer(gl.ARRAY_BUFFER, gp.colBuf)", viewer_text)
 
 
+def _make_7ey7_equivalent_skin() -> bytes:
+    """Deterministic multi-color 7ey7-like skin with drawstrings, 0.40x armband, and two-tone legs."""
+    rgba = np.zeros((64, 64, 4), dtype=np.uint8)
+    orange = (255, 95, 8, 255)
+    black = (26, 26, 26, 255)
+    white = (242, 242, 242, 255)
+    red = (255, 0, 0, 255)
+    yellow = (255, 205, 0, 255)
+    green = (86, 128, 84, 255)
+    mouth = (184, 133, 99, 255)
+    blue = (33, 29, 153, 255)
+
+    # Head (green base + orange hood outer layer + tan mouth & black eyes)
+    _fill_box_uv(rgba, 0, 0, 8, 8, 8, green)
+    rgba[11, 10] = black
+    rgba[11, 13] = black
+    rgba[13:15, 10:14] = mouth
+    _fill_box_uv(rgba, 32, 0, 8, 8, 8, orange)
+    # Leave front face window open so eyes/mouth show through
+    rgba[10:15, 41:47] = (0, 0, 0, 0)
+
+    # Torso (orange hoodie + black top-reaching drawstrings on front)
+    _fill_box_uv(rgba, 16, 16, 8, 4, 12, orange)
+    rgba[20:25, 22] = black
+    rgba[20:25, 25] = black
+
+    # Right Arm (orange sleeve + green hand + 0.40x outer-relief black/red/yellow armband)
+    _fill_box_uv(rgba, 40, 16, 4, 4, 12, orange)
+    rgba[29:32, 40:56] = green
+    # Stacked 1-voxel outer-relief stripes wrapping around right arm (sleeve UV ox=40, oy=32)
+    rgba[40, 40:56] = black
+    rgba[41, 40:56] = red
+    rgba[42, 40:56] = yellow
+
+    # Left Arm (orange sleeve + green hand)
+    _fill_box_uv(rgba, 32, 48, 4, 4, 12, orange)
+    rgba[61:64, 32:48] = green
+
+    # Right Leg (black upper pants + white lower sneakers + blue accent + white outer cuff)
+    _fill_box_uv(rgba, 0, 16, 4, 4, 12, black)
+    rgba[27:32, 0:16] = white
+    rgba[20:22, 4] = blue
+    rgba[44:46, 0:16] = white
+
+    # Left Leg (black upper pants + white lower sneakers + outer cuff)
+    _fill_box_uv(rgba, 16, 48, 4, 4, 12, black)
+    rgba[59:64, 16:32] = white
+    rgba[60:62, 0:16] = white
+
+    return _encode_png(rgba)
+
+
+def _point_in_closed_mesh(
+    point: np.ndarray,
+    verts: np.ndarray,
+    tris: np.ndarray,
+) -> bool:
+    """3-ray majority Möller-Trumbore odd-even point-in-mesh test for closed 2-manifolds."""
+    v0 = verts[tris[:, 0]]
+    v1 = verts[tris[:, 1]]
+    v2 = verts[tris[:, 2]]
+    e1 = v1 - v0
+    e2 = v2 - v0
+    s = point[None, :] - v0
+
+    rays = (
+        np.array([0.713127, 0.529713, 0.459101], dtype=np.float64),
+        np.array([-0.381411, 0.812947, 0.440019], dtype=np.float64),
+        np.array([0.271933, -0.449117, 0.851113], dtype=np.float64),
+    )
+    inside_votes = 0
+    for d in rays:
+        d = d / np.linalg.norm(d)
+        h = np.cross(np.broadcast_to(d, e2.shape), e2)
+        a = np.einsum("ij,ij->i", e1, h)
+        valid = np.abs(a) > 1e-9
+        f = np.zeros_like(a)
+        f[valid] = 1.0 / a[valid]
+        u = f * np.einsum("ij,ij->i", s, h)
+        valid &= (u >= 0.0) & (u <= 1.0)
+        q = np.cross(s, e1)
+        v = f * np.einsum("j,ij->i", d, q)
+        valid &= (v >= 0.0) & (u + v <= 1.0)
+        t = f * np.einsum("ij,ij->i", e2, q)
+        hits = int(np.sum(valid & (t > 1e-6)))
+        if (hits % 2) == 1:
+            inside_votes += 1
+    return inside_votes >= 2
+
+
+def _ortho_basis_from_axis(axis: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    n = axis / np.linalg.norm(axis)
+    ref = np.array([1.0, 0.0, 0.0], dtype=np.float64) if abs(n[0]) < 0.8 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    t1 = np.cross(n, ref)
+    t1 /= np.linalg.norm(t1)
+    t2 = np.cross(n, t1)
+    t2 /= np.linalg.norm(t2)
+    return t1, t2
+
+
+class TestMultiColorConnectorPairingAndNoCollision(unittest.TestCase, TestIntegrationHelpersMixin):
+    """Verify 100% paired connectors, zero loose parts, and zero peg-vs-socket plastic collisions."""
+
+    INTER_LIMB_PAIRS = (
+        ("Neck Joint", "Neck Socket"),
+        ("Right Shoulder Joint", "Right Shoulder Socket"),
+        ("Left Shoulder Joint", "Left Shoulder Socket"),
+        ("Right Hip Joint", "Right Hip Socket"),
+        ("Left Hip Joint", "Left Hip Socket"),
+    )
+
+    def _assert_project_connectors_and_collisions(
+        self,
+        parts: list[dict[str, Any]],
+        label: str,
+        check_inter_limb: bool = True,
+        require_all_connected: bool = True,
+    ) -> dict[str, tuple[float, float, float]]:
+        self.assertGreater(len(parts), 1, f"[{label}] expected multiple separated parts")
+        total_male = 0
+        total_female = 0
+        named_males: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+        named_females: dict[str, tuple[dict[str, Any], dict[str, Any]]] = {}
+        all_pegs_male: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        all_pegs_female: list[tuple[dict[str, Any], dict[str, Any]]] = []
+
+        mesh_cache: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        for p in parts:
+            self.assert_valid_mesh_data(p, label=label)
+            conns = p.get("connectors") or []
+            if require_all_connected:
+                self.assertGreaterEqual(len(conns), 1, f"[{label}] loose unattached part: {p['part_id']}")
+            mesh_cache[p["part_id"]] = (
+                np.asarray(p["vertices"], dtype=np.float64),
+                np.asarray(p["triangles"], dtype=np.int64),
+            )
+            for c in conns:
+                role = c.get("role")
+                if role == "male":
+                    total_male += 1
+                elif role == "female":
+                    total_female += 1
+                cname = c.get("name")
+                if cname:
+                    if role == "male":
+                        named_males[cname] = (p, c)
+                    elif role == "female":
+                        named_females[cname] = (p, c)
+                if c.get("type") in ("snap_peg", "dovetail") and "center_mm" in c and "radius_mm" in c and "length_mm" in c:
+                    if role == "male":
+                        all_pegs_male.append((p, c))
+                    elif role == "female":
+                        all_pegs_female.append((p, c))
+
+        self.assertEqual(
+            total_male,
+            total_female,
+            f"[{label}] unbalanced connectors: male={total_male} female={total_female}",
+        )
+
+        # Verify all 5 inter-limb joints are 100% paired with exact geometry
+        joint_dims: dict[str, tuple[float, float, float]] = {}
+        if check_inter_limb:
+            for m_name, f_name in self.INTER_LIMB_PAIRS:
+                self.assertIn(m_name, named_males, f"[{label}] missing male joint {m_name!r}")
+                self.assertIn(f_name, named_females, f"[{label}] missing female socket {f_name!r}")
+                mp, mc = named_males[m_name]
+                fp, fc = named_females[f_name]
+                cm = np.asarray(mc["center_mm"], dtype=np.float64)
+                cf = np.asarray(fc["center_mm"], dtype=np.float64)
+                am = np.asarray(mc["axis"], dtype=np.float64)
+                af = np.asarray(fc["axis"], dtype=np.float64)
+                self.assertLessEqual(float(np.linalg.norm(cm - cf)), 0.05, f"[{label}] {m_name} center mismatch")
+                self.assertLessEqual(float(np.dot(am, af)), -0.99, f"[{label}] {m_name} axis not opposite")
+                self.assertLessEqual(
+                    abs(float(mc["radius_mm"]) - float(fc["radius_mm"])),
+                    0.02,
+                    f"[{label}] {m_name} radius mismatch: {mc['radius_mm']} vs {fc['radius_mm']}",
+                )
+                self.assertGreaterEqual(
+                    float(fc["length_mm"]),
+                    float(mc["length_mm"]),
+                    f"[{label}] {m_name} female shorter than male: {fc['length_mm']} vs {mc['length_mm']}",
+                )
+                joint_dims[m_name] = (float(mc["radius_mm"]), float(mc["length_mm"]), float(fc["length_mm"]))
+
+        # Verify every snap_peg / dovetail male peg sits inside its mating female cavity (0 solid collisions)
+        for mp, mc in all_pegs_male:
+            cm = np.asarray(mc["center_mm"], dtype=np.float64)
+            am = np.asarray(mc["axis"], dtype=np.float64)
+            am_u = am / np.linalg.norm(am)
+            match_pair: tuple[dict[str, Any], dict[str, Any]] | None = None
+            for fp, fc in all_pegs_female:
+                if fp["part_id"] == mp["part_id"] or fc.get("type") != mc.get("type"):
+                    continue
+                cf = np.asarray(fc["center_mm"], dtype=np.float64)
+                af = np.asarray(fc["axis"], dtype=np.float64)
+                if float(np.linalg.norm(cm - cf)) <= 0.05 and float(np.dot(am_u, af / np.linalg.norm(af))) <= -0.99:
+                    match_pair = (fp, fc)
+                    break
+            self.assertIsNotNone(
+                match_pair,
+                f"[{label}] no mating female socket found for male {mc.get('name', mc['type'])} on {mp['part_id']}",
+            )
+            assert match_pair is not None
+            fp, fc = match_pair
+            self.assertLessEqual(abs(float(mc["radius_mm"]) - float(fc["radius_mm"])), 0.02)
+            self.assertGreaterEqual(float(fc["length_mm"]), float(mc["length_mm"]))
+
+            f_verts, f_tris = mesh_cache[fp["part_id"]]
+            r_half = 0.5 * float(mc["radius_mm"])
+            t1, t2 = _ortho_basis_from_axis(am_u)
+            m_len = float(mc["length_mm"])
+            axial_end = m_len - 0.15
+            if axial_end <= 0.35:
+                axial_samples = [0.5 * m_len]
+            else:
+                axial_samples = list(np.linspace(0.35, axial_end, 4))
+            for d_ax in axial_samples:
+                base_pt = cm + am_u * float(d_ax)
+                for pt in (
+                    base_pt,
+                    base_pt + t1 * r_half,
+                    base_pt - t1 * r_half,
+                    base_pt + t2 * r_half,
+                    base_pt - t2 * r_half,
+                ):
+                    self.assertFalse(
+                        _point_in_closed_mesh(pt, f_verts, f_tris),
+                        f"[{label}] peg {mc.get('name', mc['type'])} on {mp['part_id']} collides with solid plastic "
+                        f"in {fp['part_id']} at {pt.tolist()} (d={d_ax:.2f} mm)",
+                    )
+        return joint_dims
+
+    def test_all_5_presets_and_7ey7_equivalent_pairing_and_collision(self) -> None:
+        for preset_id in MINECRAFT_PRESETS:
+            with self.subTest(preset=preset_id):
+                proj = build_minecraft_3mf_project(
+                    skin_bytes=None,
+                    preset_id=preset_id,
+                    options={
+                        "voxel_size_mm": 2.5,
+                        "max_colors": 12,
+                        "color_tolerance": 32.0,
+                        "include_outer_layer": True,
+                        "outer_layer_scale": 0.40,
+                        "separate_by_color": True,
+                        "articulated_limbs": True,
+                        "clearance_mm": 0.20,
+                        "connector_type": "auto",
+                    },
+                )
+                self._assert_project_connectors_and_collisions(
+                    proj["assembled_parts"],
+                    label=f"preset:{preset_id}",
+                    check_inter_limb=True,
+                )
+
+        with self.subTest(fixture="7ey7_equivalent"):
+            proj = build_minecraft_3mf_project(
+                skin_bytes=_make_7ey7_equivalent_skin(),
+                preset_id=None,
+                options={
+                    "voxel_size_mm": 2.5,
+                    "max_colors": 12,
+                    "color_tolerance": 32.0,
+                    "include_outer_layer": True,
+                    "outer_layer_scale": 0.40,
+                    "separate_by_color": True,
+                    "articulated_limbs": True,
+                    "clearance_mm": 0.20,
+                    "connector_type": "auto",
+                },
+            )
+            dims = self._assert_project_connectors_and_collisions(
+                proj["assembled_parts"],
+                label="7ey7_equivalent",
+                check_inter_limb=True,
+            )
+            print("\n[7ey7_equivalent joint dims (r, L_m, L_f)]:", dims)
+
+    def test_all_5_studio_templates_balanced_and_manifold(self) -> None:
+        templates = {t["id"]: t for t in get_studio_templates()}
+        for tpl_id in STUDIO_TEMPLATES:
+            with self.subTest(template=tpl_id):
+                tpl = templates[tpl_id]
+                scene = build_studio_scene(
+                    primitives=tpl["primitives"],
+                    voxels=tpl["voxels"],
+                    voxel_size_mm=tpl.get("voxel_size_mm", 2.5),
+                    separate_by_color=True,
+                    clearance_mm=0.20,
+                    connector_type="auto",
+                )
+                self._assert_project_connectors_and_collisions(
+                    scene["assembled_parts"],
+                    label=f"studio:{tpl_id}",
+                    check_inter_limb=False,
+                    require_all_connected=False,
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

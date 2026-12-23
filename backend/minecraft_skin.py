@@ -798,14 +798,35 @@ def voxelize_minecraft_character(
         else:
             dominant = global_fallback
 
-        # Fill entire solid box (surface + interior core)
+        # Compute Z-slice local dominant base colors from surface voxels so
+        # multi-tone limbs (e.g. shirt/belt or pants/shoes) fill each slice locally.
+        slice_counts: dict[int, dict[str, int]] = {z: {} for z in range(z0, z0 + h)}
+        for (_, _, cz), (_, hx) in surface_colors.items():
+            sc_map = slice_counts.get(cz)
+            if sc_map is not None:
+                sc_map[hx] = sc_map.get(hx, 0) + 1
+
+        slice_dominant: dict[int, str] = {}
+        non_empty_slices = [z for z in range(z0, z0 + h) if slice_counts[z]]
+        for z in range(z0, z0 + h):
+            sc_map = slice_counts[z]
+            if sc_map:
+                slice_dominant[z] = max(sc_map.items(), key=lambda kv: (kv[1], kv[0]))[0]
+            elif non_empty_slices:
+                z_near = min(non_empty_slices, key=lambda zn: (abs(zn - z), zn))
+                near_map = slice_counts[z_near]
+                slice_dominant[z] = max(near_map.items(), key=lambda kv: (kv[1], kv[0]))[0]
+            else:
+                slice_dominant[z] = dominant
+
+        # Fill entire solid box (surface + Z-slice local interior core)
         part_grid: dict[tuple[int, int, int], str] = {}
         for x in range(x0, x0 + w):
             for y in range(y0, y0 + d):
                 for z in range(z0, z0 + h):
                     coord = (x, y, z)
                     sc = surface_colors.get(coord)
-                    part_grid[coord] = sc[1] if sc is not None else dominant
+                    part_grid[coord] = sc[1] if sc is not None else slice_dominant[z]
                     all_base_coords.add(coord)
 
         # Build 2nd-layer solid printable relief
@@ -1384,114 +1405,118 @@ def _build_limb_explode_offset(part_name: str, base_mm: float = 14.0) -> list[fl
     return list(offsets.get(part_name, [0.0, 0.0, 0.0]))
 
 
+def _homogenize_interlimb_joint_pads(
+    limb: str,
+    grid: dict[tuple[int, int, int], str],
+    spec: dict[str, Any],
+) -> dict[tuple[int, int, int], str]:
+    """Unify hidden interior 2x2xD inter-limb joint anchor columns to local base colors.
+
+    Never touches any exterior visible face (front, back, sides, outer arm, top of
+    head, or sole of foot) — only the seam-facing / interior boss voxels behind each
+    inter-limb snap-fit joint.
+    """
+    out = dict(grid)
+    x0, y0, z0 = int(spec["x0"]), int(spec["y0"]), int(spec["z0"])
+    w, d, h = int(spec["w"]), int(spec["d"]), int(spec["h"])
+    base_xs = range(x0, x0 + w)
+    base_ys = range(y0, y0 + d)
+    base_zs = range(z0, z0 + h)
+
+    def _local_dominant(xs: Any, ys: Any, zs: Any) -> str | None:
+        counts: dict[str, int] = {}
+        for x in xs:
+            for y in ys:
+                for z in zs:
+                    col = grid.get((x, y, z))
+                    if col is not None:
+                        counts[col] = counts.get(col, 0) + 1
+        if not counts:
+            for x in base_xs:
+                for y in base_ys:
+                    for z in base_zs:
+                        col = grid.get((x, y, z))
+                        if col is not None:
+                            counts[col] = counts.get(col, 0) + 1
+        if not counts:
+            return None
+        return max(counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+
+    def _paint_pad(pad_xs: Any, pad_ys: Any, pad_zs: Any, dom_xs: Any, dom_ys: Any, dom_zs: Any) -> None:
+        dom = _local_dominant(dom_xs, dom_ys, dom_zs)
+        if dom is None:
+            return
+        for x in pad_xs:
+            for y in pad_ys:
+                for z in pad_zs:
+                    if (x, y, z) in out:
+                        out[(x, y, z)] = dom
+
+    if limb == "Head":
+        _paint_pad((-1, 0), (-1, 0), (24, 25, 26), base_xs, base_ys, range(24, 28))
+    elif limb == "Torso":
+        _paint_pad((-1, 0), (-1, 0), (21, 22, 23), base_xs, base_ys, range(20, 24))
+        _paint_pad((-4, -3), (-1, 0), (21, 22), range(-4, 0), base_ys, range(20, 24))
+        _paint_pad((2, 3), (-1, 0), (21, 22), range(0, 4), base_ys, range(20, 24))
+        _paint_pad((-3, -2), (-1, 0), (12, 13, 14), range(-4, 0), base_ys, range(12, 16))
+        _paint_pad((1, 2), (-1, 0), (12, 13, 14), range(0, 4), base_ys, range(12, 16))
+    elif limb == "Right_Arm":
+        _paint_pad(range(max(x0 + 1, -7), -4), (-1, 0), (21, 22), base_xs, base_ys, range(20, 24))
+    elif limb == "Left_Arm":
+        _paint_pad(range(4, min(x0 + w - 1, 7)), (-1, 0), (21, 22), base_xs, base_ys, range(20, 24))
+    elif limb == "Right_Leg":
+        _paint_pad((-3, -2), (-1, 0), (9, 10, 11), base_xs, base_ys, range(8, 12))
+    elif limb == "Left_Leg":
+        _paint_pad((1, 2), (-1, 0), (9, 10, 11), base_xs, base_ys, range(8, 12))
+
+    return out
+
+
 def _build_articulated_extra_joints(
     part_name: str,
     voxel_size_mm: float,
     connector_type: str,
+    slim_arms: bool = False,
 ) -> list[dict[str, Any]]:
     """Build neck, shoulder, and hip joint specs matching voxel_cad.extra_joints."""
     s = float(voxel_size_mm)
     ctype = "snap_peg" if connector_type == "auto" else connector_type
     patch = [4.0 * s, 4.0 * s]
+    r_joint = round(min(2.4, max(0.95, (0.48 if ctype == "dovetail" else 0.56) * s)), 3)
+    min_w = max(0.9, 0.30 * s)
+    len_std = round(max(1.2, min(4.0, 3.0 * s - min_w - 0.50)), 3)
+    len_sh = round(max(1.2, min(3.1, 2.0 * s - min_w - 0.50)), 3) if slim_arms else len_std
+
+    def _joint(name: str, role: str, axis: list[float], center_mm: list[float]) -> dict[str, Any]:
+        return {
+            "name": name,
+            "role": role,
+            "axis": axis,
+            "center_mm": center_mm,
+            "patch_size_mm": list(patch),
+            "connector_type": ctype,
+            "peg_radius_mm": r_joint,
+            "peg_length_mm": len_sh if "Shoulder" in name else len_std,
+        }
 
     if part_name == "Torso":
         return [
-            {
-                "name": "Neck Joint",
-                "role": "male",
-                "axis": [0.0, 0.0, 1.0],
-                "center_mm": [0.0, 0.0, 24.0 * s],
-                "patch_size_mm": patch,
-                "connector_type": ctype,
-            },
-            {
-                "name": "Right Shoulder Joint",
-                "role": "male",
-                "axis": [-1.0, 0.0, 0.0],
-                "center_mm": [-4.0 * s, 0.0, 22.0 * s],
-                "patch_size_mm": patch,
-                "connector_type": ctype,
-            },
-            {
-                "name": "Left Shoulder Joint",
-                "role": "male",
-                "axis": [1.0, 0.0, 0.0],
-                "center_mm": [4.0 * s, 0.0, 22.0 * s],
-                "patch_size_mm": patch,
-                "connector_type": ctype,
-            },
-            {
-                "name": "Right Hip Joint",
-                "role": "male",
-                "axis": [0.0, 0.0, -1.0],
-                "center_mm": [-2.0 * s, 0.0, 12.0 * s],
-                "patch_size_mm": patch,
-                "connector_type": ctype,
-            },
-            {
-                "name": "Left Hip Joint",
-                "role": "male",
-                "axis": [0.0, 0.0, -1.0],
-                "center_mm": [2.0 * s, 0.0, 12.0 * s],
-                "patch_size_mm": patch,
-                "connector_type": ctype,
-            },
+            _joint("Neck Joint", "male", [0.0, 0.0, 1.0], [0.0, 0.0, 24.0 * s]),
+            _joint("Right Shoulder Joint", "male", [-1.0, 0.0, 0.0], [-4.0 * s, 0.0, 22.0 * s]),
+            _joint("Left Shoulder Joint", "male", [1.0, 0.0, 0.0], [4.0 * s, 0.0, 22.0 * s]),
+            _joint("Right Hip Joint", "male", [0.0, 0.0, -1.0], [-2.0 * s, 0.0, 12.0 * s]),
+            _joint("Left Hip Joint", "male", [0.0, 0.0, -1.0], [2.0 * s, 0.0, 12.0 * s]),
         ]
     if part_name == "Head":
-        return [
-            {
-                "name": "Neck Socket",
-                "role": "female",
-                "axis": [0.0, 0.0, -1.0],
-                "center_mm": [0.0, 0.0, 24.0 * s],
-                "patch_size_mm": patch,
-                "connector_type": ctype,
-            }
-        ]
+        return [_joint("Neck Socket", "female", [0.0, 0.0, -1.0], [0.0, 0.0, 24.0 * s])]
     if part_name == "Right_Arm":
-        return [
-            {
-                "name": "Right Shoulder Socket",
-                "role": "female",
-                "axis": [1.0, 0.0, 0.0],
-                "center_mm": [-4.0 * s, 0.0, 22.0 * s],
-                "patch_size_mm": patch,
-                "connector_type": ctype,
-            }
-        ]
+        return [_joint("Right Shoulder Socket", "female", [1.0, 0.0, 0.0], [-4.0 * s, 0.0, 22.0 * s])]
     if part_name == "Left_Arm":
-        return [
-            {
-                "name": "Left Shoulder Socket",
-                "role": "female",
-                "axis": [-1.0, 0.0, 0.0],
-                "center_mm": [4.0 * s, 0.0, 22.0 * s],
-                "patch_size_mm": patch,
-                "connector_type": ctype,
-            }
-        ]
+        return [_joint("Left Shoulder Socket", "female", [-1.0, 0.0, 0.0], [4.0 * s, 0.0, 22.0 * s])]
     if part_name == "Right_Leg":
-        return [
-            {
-                "name": "Right Hip Socket",
-                "role": "female",
-                "axis": [0.0, 0.0, 1.0],
-                "center_mm": [-2.0 * s, 0.0, 12.0 * s],
-                "patch_size_mm": patch,
-                "connector_type": ctype,
-            }
-        ]
+        return [_joint("Right Hip Socket", "female", [0.0, 0.0, 1.0], [-2.0 * s, 0.0, 12.0 * s])]
     if part_name == "Left_Leg":
-        return [
-            {
-                "name": "Left Hip Socket",
-                "role": "female",
-                "axis": [0.0, 0.0, 1.0],
-                "center_mm": [2.0 * s, 0.0, 12.0 * s],
-                "patch_size_mm": patch,
-                "connector_type": ctype,
-            }
-        ]
+        return [_joint("Left Hip Socket", "female", [0.0, 0.0, 1.0], [2.0 * s, 0.0, 12.0 * s])]
     return []
 
 
@@ -1733,8 +1758,17 @@ def build_minecraft_3mf_project(
     if articulated_limbs and separate_by_color:
         limb_order = ("Head", "Torso", "Right_Arm", "Left_Arm", "Right_Leg", "Left_Leg")
         for limb in limb_order:
-            grid = vox["parts_voxels"][limb]
-            extra_joints = _build_articulated_extra_joints(limb, voxel_size_mm, connector_type)
+            grid = _homogenize_interlimb_joint_pads(
+                limb,
+                vox["parts_voxels"][limb],
+                limb_specs_by_name[limb],
+            )
+            extra_joints = _build_articulated_extra_joints(
+                limb,
+                voxel_size_mm,
+                connector_type,
+                slim_arms=slim_arms,
+            )
             axis_nodes = (
                 _build_limb_axis_nodes(limb_specs_by_name[limb], voxel_size_mm, outer_layer_scale)
                 if use_flat_relief
@@ -1768,12 +1802,33 @@ def build_minecraft_3mf_project(
                 cs["group"] = limb.replace("_", " ")
                 connectors_summary.append(cs)
 
-        # Record the 5 inter-limb snap-fit joints explicitly if not already counted
-        joint_names = ("Neck Joint", "Right Shoulder Joint", "Left Shoulder Joint", "Right Hip Joint", "Left Hip Joint")
-        existing_labels = {str(c.get("label", "")) for c in connectors_summary}
+        # Record inter-limb snap-fit joints only when BOTH male and female halves actually exist
+        joint_pairs = (
+            ("Neck Joint", "Neck Socket"),
+            ("Right Shoulder Joint", "Right Shoulder Socket"),
+            ("Left Shoulder Joint", "Left Shoulder Socket"),
+            ("Right Hip Joint", "Right Hip Socket"),
+            ("Left Hip Joint", "Left Hip Socket"),
+        )
+        present_male_names = {
+            str(conn.get("name", ""))
+            for p in assembled_parts
+            for conn in (p.get("connectors") or [])
+            if conn.get("role") == "male"
+        }
+        present_female_names = {
+            str(conn.get("name", ""))
+            for p in assembled_parts
+            for conn in (p.get("connectors") or [])
+            if conn.get("role") == "female"
+        }
+        existing_labels = {
+            str(c.get("label") or c.get("name") or "")
+            for c in connectors_summary
+        }
         ctype_eff = "snap_peg" if connector_type == "auto" else connector_type
-        for jname in joint_names:
-            if jname not in existing_labels:
+        for jname, sname in joint_pairs:
+            if jname not in existing_labels and jname in present_male_names and sname in present_female_names:
                 connectors_summary.append(
                     {
                         "type": ctype_eff,
@@ -1821,7 +1876,12 @@ def build_minecraft_3mf_project(
         limb_order = ("Head", "Torso", "Right_Arm", "Left_Arm", "Right_Leg", "Left_Leg")
         for limb in limb_order:
             grid = vox["parts_voxels"][limb]
-            extra_joints = _build_articulated_extra_joints(limb, voxel_size_mm, connector_type)
+            extra_joints = _build_articulated_extra_joints(
+                limb,
+                voxel_size_mm,
+                connector_type,
+                slim_arms=slim_arms,
+            )
             dominant_col = next(iter(grid.values()), "#B8C0CC")
             axis_nodes = (
                 _build_limb_axis_nodes(limb_specs_by_name[limb], voxel_size_mm, outer_layer_scale)
