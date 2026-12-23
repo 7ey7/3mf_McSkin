@@ -729,27 +729,6 @@ def _mesh_subgrid_tenon_child(
     node_coords[v_idx] = _sub_coords(v_idx, min_c[v_idx], max_c[v_idx])
     node_coords[ax_idx] = _build_axis_nodes(ax_idx, min_c[ax_idx], max_c[ax_idx], S, origin, axis_nodes_mm)
 
-    # Shorten the deepest stem slice by min(0.25, 0.20 * deepest_stem_width) along -axis
-    # so shallow cells never invert and the tenon tip seats effortlessly.
-    deepest_stem_w = S
-    if stem_cells:
-        if ax_sign > 0:
-            deep_w = min(p[ax_idx] for p in stem_cells)
-            d_lo, d_hi = _cell_span(ax_idx, deep_w, S, origin, axis_nodes_mm)
-            deepest_stem_w = d_hi - d_lo
-            tip_pull = min(0.25, 0.20 * deepest_stem_w)
-            tip_plane_idx = deep_w - min_c[ax_idx]
-            if tip_plane_idx == 0:
-                node_coords[ax_idx][tip_plane_idx] += tip_pull
-        else:
-            deep_w = max(p[ax_idx] for p in stem_cells)
-            d_lo, d_hi = _cell_span(ax_idx, deep_w, S, origin, axis_nodes_mm)
-            deepest_stem_w = d_hi - d_lo
-            tip_pull = min(0.25, 0.20 * deepest_stem_w)
-            tip_plane_idx = deep_w - min_c[ax_idx] + 1
-            if tip_plane_idx == len(node_coords[ax_idx]) - 1:
-                node_coords[ax_idx][tip_plane_idx] -= tip_pull
-
     # Group stem cells by W slice so neighbor checks use the same slice
     stem_by_w: dict[int, set[tuple[int, int]]] = defaultdict(set)
     for p in stem_cells:
@@ -760,14 +739,39 @@ def _mesh_subgrid_tenon_child(
     for p in cap_voxels:
         cap_by_w[p[ax_idx]].add((p[u_idx], p[v_idx]))
 
-    sub_occupied: set[tuple[int, int, int]] = set()
+    # Shorten the deepest stem slice by min(0.25, 0.20 * deepest_stem_width) along -axis
+    # ONLY when no cap voxel shares that slice (never shrink an exterior skin cap face!).
+    deepest_stem_w = S
+    if stem_cells:
+        if ax_sign > 0:
+            deep_w = min(p[ax_idx] for p in stem_cells)
+            d_lo, d_hi = _cell_span(ax_idx, deep_w, S, origin, axis_nodes_mm)
+            deepest_stem_w = d_hi - d_lo
+            tip_pull = min(0.25, 0.20 * deepest_stem_w)
+            tip_plane_idx = deep_w - min_c[ax_idx]
+            if tip_plane_idx == 0 and deep_w not in cap_by_w:
+                node_coords[ax_idx][tip_plane_idx] += tip_pull
+        else:
+            deep_w = max(p[ax_idx] for p in stem_cells)
+            d_lo, d_hi = _cell_span(ax_idx, deep_w, S, origin, axis_nodes_mm)
+            deepest_stem_w = d_hi - d_lo
+            tip_pull = min(0.25, 0.20 * deepest_stem_w)
+            tip_plane_idx = deep_w - min_c[ax_idx] + 1
+            if tip_plane_idx == len(node_coords[ax_idx]) - 1 and deep_w not in cap_by_w:
+                node_coords[ax_idx][tip_plane_idx] -= tip_pull
 
-    def _add_sub(u_base: int, v_base: int, w_local: int, su: int, sv: int) -> None:
+    sub_occupied: set[tuple[int, int, int]] = set()
+    stem_sub_cells: set[tuple[int, int, int]] = set()
+
+    def _add_sub(u_base: int, v_base: int, w_local: int, su: int, sv: int, is_stem: bool = False) -> None:
         idx = [0, 0, 0]
         idx[u_idx] = u_base + su
         idx[v_idx] = v_base + sv
         idx[ax_idx] = w_local
-        sub_occupied.add((idx[0], idx[1], idx[2]))
+        key = (idx[0], idx[1], idx[2])
+        sub_occupied.add(key)
+        if is_stem:
+            stem_sub_cells.add(key)
 
     # Fill cap voxels (all 3x3 sub-cells)
     for p in cap_voxels:
@@ -788,16 +792,16 @@ def _mesh_subgrid_tenon_child(
         layer_set = stem_by_w[pw] | cap_by_w.get(pw, set())
 
         # Center always occupied
-        _add_sub(ub, vb, wl, 1, 1)
+        _add_sub(ub, vb, wl, 1, 1, is_stem=True)
         # Edge sub-cells occupied iff orthogonal neighbor occupied in same slice
         if (pu + 1, pv) in layer_set:
-            _add_sub(ub, vb, wl, 2, 1)
+            _add_sub(ub, vb, wl, 2, 1, is_stem=True)
         if (pu - 1, pv) in layer_set:
-            _add_sub(ub, vb, wl, 0, 1)
+            _add_sub(ub, vb, wl, 0, 1, is_stem=True)
         if (pu, pv + 1) in layer_set:
-            _add_sub(ub, vb, wl, 1, 2)
+            _add_sub(ub, vb, wl, 1, 2, is_stem=True)
         if (pu, pv - 1) in layer_set:
-            _add_sub(ub, vb, wl, 1, 0)
+            _add_sub(ub, vb, wl, 1, 0, is_stem=True)
         # Corner sub-cells occupied iff all 3 corner neighbors occupied in same slice
         for su in (0, 2):
             du = su - 1
@@ -808,22 +812,25 @@ def _mesh_subgrid_tenon_child(
                     and (pu, pv + dv) in layer_set
                     and (pu + du, pv + dv) in layer_set
                 ):
-                    _add_sub(ub, vb, wl, su, sv)
+                    _add_sub(ub, vb, wl, su, sv, is_stem=True)
 
     verts, tris, tri_meta = _mesh_rectilinear_grid(
         sub_occupied, node_coords[0], node_coords[1], node_coords[2]
     )
 
-    # Apply subtle chamfer on the deepest stem insertion tip face(s)
+    # Apply subtle chamfer ONLY on true stem insertion tip face(s) — never on exterior cap voxels!
     if stem_cells:
         neg_axis = _OPPOSITE_DIR[axis]
         tip_w = min(p[ax_idx] for p in stem_cells) if ax_sign > 0 else max(p[ax_idx] for p in stem_cells)
         tip_wl = tip_w - min_c[ax_idx]
         tip_tri_indices: list[int] = [
             ti for ti, (ix, iy, iz, d) in enumerate(tri_meta)
-            if d == neg_axis and (ix, iy, iz)[ax_idx] == tip_wl
+            if d == neg_axis
+            and (ix, iy, iz)[ax_idx] == tip_wl
+            and (ix, iy, iz) in stem_sub_cells
         ]
-        if tip_tri_indices:
+        # Skip chamfer when the tip face borders a cap voxel (prevents distorting exterior walls)
+        if tip_tri_indices and tip_w not in cap_by_w:
             min_lat_stem_w = float("inf")
             for p in stem_cells:
                 for lk in (u_idx, v_idx):
@@ -2234,18 +2241,24 @@ def _mesh_region_blind_subgrid(
     voxel_size_mm: float,
     origin_mm: tuple[float, float, float],
     axis_nodes_mm: tuple[dict[int, tuple[float, float]], dict[int, tuple[float, float]], dict[int, tuple[float, float]]] | None = None,
+    stem_cells: dict[tuple[int, int, int], int] | None = None,
+    tenon_axis: tuple[int, int, int] | None = None,
+    clearance_mm: float = 0.20,
 ) -> tuple[list[list[float]], list[list[int]]]:
     """
-    Mesh a voxel region containing half-voxel blind mortise pockets (parent)
-    and/or clearance-inset blind tenon plugs (child) on a shared rectilinear
-    sub-grid where affected indices subdivide into 3 contiguous slices
-    ``[c0, c0 + lo_off, c1 - hi_off, c1]``. Guaranteed 100% closed 2-manifold.
+    Mesh a voxel region containing half-voxel blind mortise pockets (parent),
+    clearance-inset blind tenon plugs (child), and/or full-voxel Mechanism 1a
+    ``stem_cells`` on a shared rectilinear sub-grid where affected indices
+    subdivide into 3 contiguous slices ``[c0, c0 + lo_off, c1 - hi_off, c1]``.
+    Guaranteed 100% closed 2-manifold.
     """
-    all_cells = set(voxels) | set(blind_tenons.keys())
+    stem_set = set(stem_cells.keys()) if (stem_cells and tenon_axis is not None) else set()
+    all_cells = set(voxels) | set(blind_tenons.keys()) | stem_set
     if not all_cells:
         return [], []
 
     S = float(voxel_size_mm)
+    tol = max(0.05, float(clearance_mm))
     origin = (float(origin_mm[0]), float(origin_mm[1]), float(origin_mm[2]))
     min_c = [min(p[k] for p in all_cells) for k in range(3)]
     max_c = [max(p[k] for p in all_cells) for k in range(3)]
@@ -2263,9 +2276,19 @@ def _mesh_region_blind_subgrid(
             scale = (0.86 * w) / (lo_c + hi_c)
             lo_c *= scale
             hi_c *= scale
-        # For lateral splits keep the largest safe wall margin; for axial keep tight pocket
         axis_lo_off[ak][ci] = max(axis_lo_off[ak].get(ci, 0.0), lo_c)
         axis_hi_off[ak][ci] = max(axis_hi_off[ak].get(ci, 0.0), hi_c)
+
+    if stem_set and tenon_axis is not None:
+        t_ax = 0 if tenon_axis[0] != 0 else (1 if tenon_axis[1] != 0 else 2)
+        t_u, t_v = [k for k in range(3) if k != t_ax]
+        for p in stem_set:
+            u0, u1 = _cell_span(t_u, p[t_u], S, origin, axis_nodes_mm)
+            v0, v1 = _cell_span(t_v, p[t_v], S, origin, axis_nodes_mm)
+            lu = min(tol, 0.30 * (u1 - u0))
+            lv = min(tol, 0.30 * (v1 - v0))
+            _register_split(t_u, p[t_u], lu, lu)
+            _register_split(t_v, p[t_v], lv, lv)
 
     for p0, bm in blind_mortises.items():
         ax = bm["axis"]
@@ -2273,10 +2296,10 @@ def _mesh_region_blind_subgrid(
         u_i, v_i = [k for k in range(3) if k != ax_i]
         _register_split(u_i, p0[u_i], bm["m_u"], bm["m_u"])
         _register_split(v_i, p0[v_i], bm["m_v"], bm["m_v"])
-        # Keep >= 0.45 * w back wall: pocket is at +ax side (hi_off) or -ax side (lo_off)
+        # Cap axial pocket depth to 0.44 * aw so opposing pockets on the same slice always leave a solid mid-wall
         c0, c1 = _cell_span(ax_i, p0[ax_i], S, origin, axis_nodes_mm)
         aw = c1 - c0
-        d = min(bm["depth_mm"], 0.48 * aw if (p0[ax_i] in axis_lo_off[ax_i] or p0[ax_i] in axis_hi_off[ax_i]) else 0.56 * aw)
+        d = min(bm["depth_mm"], 0.44 * aw)
         if ax[ax_i] > 0:
             axis_hi_off[ax_i][p0[ax_i]] = max(axis_hi_off[ax_i].get(p0[ax_i], 0.0), d)
             axis_lo_off[ax_i].setdefault(p0[ax_i], 0.0)
@@ -2292,7 +2315,7 @@ def _mesh_region_blind_subgrid(
         _register_split(v_i, p0[v_i], bt["ins_v"], bt["ins_v"])
         c0, c1 = _cell_span(ax_i, p0[ax_i], S, origin, axis_nodes_mm)
         aw = c1 - c0
-        t_len = max(0.18, min(bt["t_len"], 0.85 * aw))
+        t_len = max(0.16, min(bt["t_len"], 0.42 * aw))
         if ax[ax_i] > 0:
             axis_hi_off[ax_i][p0[ax_i]] = max(axis_hi_off[ax_i].get(p0[ax_i], 0.0), t_len)
             axis_lo_off[ax_i].setdefault(p0[ax_i], 0.0)
@@ -2312,6 +2335,10 @@ def _mesh_region_blind_subgrid(
             w = c1 - c0
             lo_o = axis_lo_off[ak].get(ci, 0.0)
             hi_o = axis_hi_off[ak].get(ci, 0.0)
+            if lo_o > 1e-4 and hi_o > 1e-4 and lo_o + hi_o >= w - 0.02:
+                scale = (0.88 * w) / (lo_o + hi_o)
+                lo_o *= scale
+                hi_o *= scale
             cuts: list[float] = [c0]
             kinds: list[str] = []
             if lo_o > 1e-4 and hi_o > 1e-4 and lo_o + hi_o < w - 1e-3:
@@ -2333,6 +2360,22 @@ def _mesh_region_blind_subgrid(
         coords.append(last_hi)
         node_coords[ak] = coords
 
+    # Optional tip-pull on deepest stem slice if no cap voxel or blind op shares that slice
+    if stem_set and tenon_axis is not None:
+        t_ax = 0 if tenon_axis[0] != 0 else (1 if tenon_axis[1] != 0 else 2)
+        t_sign = tenon_axis[t_ax]
+        deep_w = min(p[t_ax] for p in stem_set) if t_sign > 0 else max(p[t_ax] for p in stem_set)
+        has_cap_or_blind = any(p[t_ax] == deep_w for p in voxels) or any(p[t_ax] == deep_w for p in blind_tenons)
+        if not has_cap_or_blind:
+            d_lo, d_hi = _cell_span(t_ax, deep_w, S, origin, axis_nodes_mm)
+            tip_pull = min(0.25, 0.20 * (d_hi - d_lo))
+            if t_sign > 0 and deep_w == min_c[t_ax]:
+                if node_coords[t_ax][1] - (node_coords[t_ax][0] + tip_pull) > 0.05:
+                    node_coords[t_ax][0] += tip_pull
+            elif t_sign < 0 and deep_w == max_c[t_ax]:
+                if (node_coords[t_ax][-1] - tip_pull) - node_coords[t_ax][-2] > 0.05:
+                    node_coords[t_ax][-1] -= tip_pull
+
     # Populate occupied sub-cells
     sub_occupied: set[tuple[int, int, int]] = set()
     for vx, vy, vz in voxels:
@@ -2349,7 +2392,6 @@ def _mesh_region_blind_subgrid(
             ax = bm["axis"]
             ax_i = 0 if ax[0] != 0 else (1 if ax[1] != 0 else 2)
             u_i, v_i = [k for k in range(3) if k != ax_i]
-            # Pocket occupies center ('mid') on u, v and front ('hi' if +ax else 'lo') on ax_i
             ukinds = cell_slice_kind[u_i][(vx, vy, vz)[u_i]]
             vkinds = cell_slice_kind[v_i][(vx, vy, vz)[v_i]]
             akinds = cell_slice_kind[ax_i][(vx, vy, vz)[ax_i]]
@@ -2371,6 +2413,48 @@ def _mesh_region_blind_subgrid(
                             and front_kind in akinds
                         )
                         if not is_pocket:
+                            sub_occupied.add((sx, sy, sz))
+
+    # Add full-voxel Mechanism 1a stem_cells if present (never drop them when blind_mortises coexist!)
+    if stem_set and tenon_axis is not None:
+        t_ax = 0 if tenon_axis[0] != 0 else (1 if tenon_axis[1] != 0 else 2)
+        t_u, t_v = [k for k in range(3) if k != t_ax]
+        stem_by_w: dict[int, set[tuple[int, int]]] = defaultdict(set)
+        for p in stem_set:
+            stem_by_w[p[t_ax]].add((p[t_u], p[t_v]))
+        cap_by_w: dict[int, set[tuple[int, int]]] = defaultdict(set)
+        for p in voxels:
+            cap_by_w[p[t_ax]].add((p[t_u], p[t_v]))
+        for p in stem_set:
+            pw, pu, pv = p[t_ax], p[t_u], p[t_v]
+            layer_set = stem_by_w[pw] | cap_by_w.get(pw, set())
+            xs_r = cell_sub_ranges[0][p[0]]
+            ys_r = cell_sub_ranges[1][p[1]]
+            zs_r = cell_sub_ranges[2][p[2]]
+            for ix_k, sx in enumerate(xs_r):
+                for iy_k, sy in enumerate(ys_r):
+                    for iz_k, sz in enumerate(zs_r):
+                        ks = (
+                            cell_slice_kind[0][p[0]][ix_k],
+                            cell_slice_kind[1][p[1]][iy_k],
+                            cell_slice_kind[2][p[2]][iz_k],
+                        )
+                        ku, kv = ks[t_u], ks[t_v]
+                        du = -1 if ku == "lo" else (1 if ku == "hi" else 0)
+                        dv = -1 if kv == "lo" else (1 if kv == "hi" else 0)
+                        if du == 0 and dv == 0:
+                            ok = True
+                        elif dv == 0:
+                            ok = (pu + du, pv) in layer_set
+                        elif du == 0:
+                            ok = (pu, pv + dv) in layer_set
+                        else:
+                            ok = (
+                                (pu + du, pv) in layer_set
+                                and (pu, pv + dv) in layer_set
+                                and (pu + du, pv + dv) in layer_set
+                            )
+                        if ok:
                             sub_occupied.add((sx, sy, sz))
 
     # Add blind tenon plugs on child
@@ -2676,6 +2760,12 @@ def separate_voxels_by_color_glue_free(
 
     # Build single shared unified multi-color mesh from original surface colors
     all_occ = set(norm_grid.keys())
+    # Strictly interior voxels (all 6 neighbors occupied): ONLY these may ever be
+    # full-voxel carved by Mechanism 1a, guaranteeing 0 exterior skin holes and 0 warped colors!
+    interior_voxels: set[tuple[int, int, int]] = {
+        v for v in all_occ
+        if all((v[0] + dx, v[1] + dy, v[2] + dz) in all_occ for dx, dy, dz in _DIRS_6)
+    }
     min_x = min(v[0] for v in all_occ)
     max_x = max(v[0] for v in all_occ)
     min_y = min(v[1] for v in all_occ)
@@ -2826,14 +2916,14 @@ def separate_voxels_by_color_glue_free(
             v0, v1 = _cell_span(v_i, p0[v_i], S, origin, axis_nodes_mm)
             a0, a1 = _cell_span(ax_i, p0[ax_i], S, origin, axis_nodes_mm)
             uw, vw, aw = u1 - u0, v1 - v0, a1 - a0
-            depth = 0.52 * aw
+            depth = 0.44 * aw
             m_u = max(0.25, min(0.32 * uw, 0.5 * uw - tol - 0.20))
             m_v = max(0.25, min(0.32 * vw, 0.5 * vw - tol - 0.20))
             pocket_u = max(0.15, uw - 2.0 * m_u)
             pocket_v = max(0.15, vw - 2.0 * m_v)
             tol_u = min(tol, 0.28 * pocket_u)
             tol_v = min(tol, 0.28 * pocket_v)
-            t_len = max(0.22, depth - min(0.18, 0.22 * depth))
+            t_len = max(0.18, depth - min(0.18, 0.24 * depth))
             parent["blind_mortises"][p0] = {
                 "axis": axis,
                 "depth_mm": depth,
@@ -2903,7 +2993,11 @@ def separate_voxels_by_color_glue_free(
                         for cvj in rvj:
                             p0 = (cvj[0] + nd[0], cvj[1] + nd[1], cvj[2] + nd[2])
                             pb = (p0[0] + nd[0], p0[1] + nd[1], p0[2] + nd[2])
-                            if p0 not in protected_joint_voxels and pb not in protected_joint_voxels:
+                            if (
+                                p0 in interior_voxels
+                                and p0 not in protected_joint_voxels
+                                and pb not in protected_joint_voxels
+                            ):
                                 if p0 in pkv and pb in pkv:
                                     before += 1
                                 if p0 in pkv_after and pb in pkv_after:
@@ -2919,14 +3013,19 @@ def separate_voxels_by_color_glue_free(
 
         for cv in contacts:
             p0 = (cv[0] + neg[0], cv[1] + neg[1], cv[2] + neg[2])
-            if p0 not in parent["voxels"] or p0 in protected_joint_voxels:
+            if p0 not in parent["voxels"] or p0 not in interior_voxels or p0 in protected_joint_voxels:
                 continue
             safe_d = 0
             for d_try in range(max_carve_d, 0, -1):
                 chain = [(p0[0] + neg[0] * s, p0[1] + neg[1] * s, p0[2] + neg[2] * s) for s in range(d_try)]
                 backer = (p0[0] + neg[0] * d_try, p0[1] + neg[1] * d_try, p0[2] + neg[2] * d_try)
                 if (
-                    all(pv in parent["voxels"] and pv not in protected_joint_voxels for pv in chain)
+                    all(
+                        pv in parent["voxels"]
+                        and pv in interior_voxels
+                        and pv not in protected_joint_voxels
+                        for pv in chain
+                    )
                     and backer in parent["voxels"]
                 ):
                     if _would_starve(set(chain)):
@@ -2951,7 +3050,12 @@ def separate_voxels_by_color_glue_free(
                 chain = [(p0[0] + neg[0] * s, p0[1] + neg[1] * s, p0[2] + neg[2] * s) for s in range(d_try)]
                 backer = (p0[0] + neg[0] * d_try, p0[1] + neg[1] * d_try, p0[2] + neg[2] * d_try)
                 if (
-                    all(pv in parent["voxels"] and pv not in protected_joint_voxels for pv in chain)
+                    all(
+                        pv in parent["voxels"]
+                        and pv in interior_voxels
+                        and pv not in protected_joint_voxels
+                        for pv in chain
+                    )
                     and backer in parent["voxels"]
                 ):
                     test_parent = parent["voxels"] - set(chain)
@@ -3013,7 +3117,7 @@ def separate_voxels_by_color_glue_free(
         # Carvable-aware BFS attachment from largest core outward
         while remaining:
             best_pair: tuple[int, int, tuple[int, int, int], list[tuple[int, int, int]]] | None = None
-            best_score = (-1, -1, -1, -1, -1, -1, -1)
+            best_score = (-1, -1, -1, -1, -1, -1, -1, -1)
             for ri in remaining:
                 rv = regions[ri]["voxels"]
                 for pi in attached_indices:
@@ -3030,7 +3134,7 @@ def separate_voxels_by_color_glue_free(
                             p0 = (cv[0] + nd[0], cv[1] + nd[1], cv[2] + nd[2])
                             pb = (p0[0] + nd[0], p0[1] + nd[1], p0[2] + nd[2])
                             if p0 in cur_pv and p0 not in protected_joint_voxels:
-                                if pb in cur_pv:
+                                if p0 in interior_voxels and pb in cur_pv:
                                     full_unprot += 1
                                 if p0 not in used_blind_voxels and _can_blind_carve(p0, d):
                                     blind_avail += 1
@@ -3040,10 +3144,11 @@ def separate_voxels_by_color_glue_free(
                         )
                         has_open = 1 if exposed > 0 else 0
                         sc = (
-                            1 if full_unprot > 0 else 0,
-                            1 if blind_avail > 0 else 0,
+                            1 if (full_unprot > 0 or blind_avail > 0) else 0,
                             has_open,
+                            1 if full_unprot > 0 else 0,
                             full_unprot,
+                            blind_avail,
                             exposed,
                             len(contacts) * 2 + priority[d],
                             len(cur_pv),
@@ -3182,6 +3287,9 @@ def separate_voxels_by_color_glue_free(
                 S,
                 origin,
                 axis_nodes_mm=axis_nodes_mm,
+                stem_cells=reg["stem_cells"],
+                tenon_axis=reg["tenon_axis"],
+                clearance_mm=tol,
             )
         if reg["stem_cells"] and reg["tenon_axis"] is not None:
             return _mesh_subgrid_tenon_child(

@@ -944,6 +944,40 @@ class TestArticulatedJointsAndInteriorFill(unittest.TestCase):
                 f"female socket too shallow on {mname}/{fname}",
             )
 
+    def test_head_bottom_uv_orientation_and_flush_outer_underside(self) -> None:
+        arr = np.zeros((64, 64, 4), dtype=np.uint8)
+        # Base head all green
+        arr[0:16, 0:32] = [0x52, 0x7A, 0x50, 255]
+        # Base bottom UV (x=16..23, y=0..7): mark interior row py=1 (back y=+2) orange, py=6 (front y=-3) blue
+        # (edge rows y=+3 / y=-4 share voxels with back/front faces which have higher _FACE_PRIORITY)
+        arr[1, 16:24] = [0xFF, 0x5F, 0x08, 255]
+        arr[6, 16:24] = [0x21, 0x1D, 0x99, 255]
+
+        # Outer hood covering back, sides, and bottom back rows py=0..2 (y=+3..+1)
+        arr[8:16, 56:64] = [0xFF, 0x5F, 0x08, 255]  # outer back
+        arr[8:16, 32:38] = [0xFF, 0x5F, 0x08, 255]  # outer right (back 6 cols)
+        arr[8:16, 50:56] = [0xFF, 0x5F, 0x08, 255]  # outer left (back 6 cols)
+        arr[0:3, 48:56] = [0xFF, 0x5F, 0x08, 255]   # outer bottom (back 3 rows)
+
+        # Base body so voxelizer succeeds cleanly
+        arr[16:32, 0:64] = [0xFF, 0x5F, 0x08, 255]
+        arr[48:64, 0:64] = [0xFF, 0x5F, 0x08, 255]
+
+        vox_base = voxelize_minecraft_character(arr, slim_arms=False, include_outer_layer=False)
+        hb = vox_base["parts_voxels"]["Head"]
+        # Bottom UV py=1 must map to back interior (y=+2), py=6 to front interior (y=-3)
+        for vx in range(-3, 3):
+            self.assertEqual(hb[(vx, 2, 24)], "#FF5F08")
+            self.assertEqual(hb[(vx, -3, 24)], "#211D99")
+
+        vox_outer = voxelize_minecraft_character(arr, slim_arms=False, include_outer_layer=True)
+        ho = vox_outer["parts_voxels"]["Head"]
+        # Back overhang underside (y=+2, +3) must be flush orange at z=24 with NO z=23 protrusion
+        for vx in range(-4, 4):
+            for vy in (2, 3):
+                self.assertEqual(ho[(vx, vy, 24)], "#FF5F08")
+                self.assertNotIn((vx, vy, 23), ho)
+
 
 if __name__ == "__main__":
     unittest.main()

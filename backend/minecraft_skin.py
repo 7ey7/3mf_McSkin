@@ -631,7 +631,7 @@ def _face_voxel_and_uv(
         ux, uy = ox + d + w, oy
         for u in range(w):
             for v in range(d):
-                samples.append(((x0 + u, y0 + v, z0), ux + u, uy + v))
+                samples.append(((x0 + u, y0 + d - 1 - v, z0), ux + u, uy + v))
     elif face == "front":
         ux, uy = ox + d, oy + d
         for u in range(w):
@@ -904,6 +904,28 @@ def voxelize_minecraft_character(
                                 )
                                 if ccoord not in part_grid and ccoord not in part_outer:
                                     part_outer[ccoord] = col_a
+
+            # Flush-paint Head's overhanging bottom voxels from the 2nd-layer bottom UV
+            # when all other non-bottom exposed faces are covered by part_outer (keeps
+            # z = 24 flat with zero torso collision and zero print overhang).
+            if name == "Head" and "bottom" in skip_outer:
+                non_bottom_dirs = (
+                    (0, -1, 0),
+                    (0, 1, 0),
+                    (-1, 0, 0),
+                    (1, 0, 0),
+                    (0, 0, 1),
+                )
+                for (cx, cy, cz), px, py in _face_voxel_and_uv("bottom", x0, y0, z0, w, d, h, ox, oy):
+                    if 0 <= px < 64 and 0 <= py < 64 and int(arr[py, px, 3]) >= 128:
+                        hx = _rgb_to_hex(arr[py, px, 0], arr[py, px, 1], arr[py, px, 2])
+                        all_other_covered = all(
+                            ((cx + nx, cy + ny, cz + nz) in part_grid)
+                            or ((cx + nx, cy + ny, cz + nz) in part_outer)
+                            for nx, ny, nz in non_bottom_dirs
+                        )
+                        if all_other_covered and (cx, cy, cz) in part_grid:
+                            part_grid[(cx, cy, cz)] = hx
 
         parts_voxels[name] = part_grid
         outer_candidates[name] = part_outer

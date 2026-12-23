@@ -1536,6 +1536,135 @@ class TestMultiColorConnectorPairingAndNoCollision(unittest.TestCase, TestIntegr
             )
             print("\n[7ey7_equivalent joint dims (r, L_m, L_f)]:", dims)
 
+    def _assert_zero_exterior_holes_and_color_warp(
+        self,
+        skin_bytes: bytes | None,
+        preset_id: str | None,
+        label: str,
+    ) -> None:
+        from backend.minecraft_skin import (
+            _build_limb_axis_nodes,
+            _part_specs,
+            get_preset_skins,
+            parse_skin_image,
+            quantize_skin_palette,
+            voxelize_minecraft_character,
+        )
+        from backend.voxel_cad import _DIRS_6, _cell_span
+
+        if skin_bytes is None:
+            chosen = next(p for p in get_preset_skins() if p["id"] == preset_id)
+            skin_bytes = base64.b64decode(chosen["png_base64"])
+
+        opts = {
+            "voxel_size_mm": 2.5,
+            "max_colors": 12,
+            "color_tolerance": 32.0,
+            "include_outer_layer": True,
+            "outer_layer_scale": 0.40,
+            "separate_by_color": True,
+            "articulated_limbs": True,
+            "clearance_mm": 0.20,
+            "connector_type": "auto",
+        }
+        proj = build_minecraft_3mf_project(skin_bytes=skin_bytes, preset_id=None, options=opts)
+        parts = proj["assembled_parts"]
+
+        parsed = parse_skin_image(skin_bytes)
+        slim = parsed["slim_arms"]
+        quant = quantize_skin_palette(
+            parsed["rgba"],
+            max_colors=12,
+            color_tolerance=32.0,
+            uv_only=True,
+            slim_arms=slim,
+        )
+        vox = voxelize_minecraft_character(quant["rgba"], slim_arms=slim, include_outer_layer=True)
+        specs = {sp["name"]: sp for sp in _part_specs(slim)}
+        S = 2.5
+
+        all_occ_union: set[tuple[int, int, int]] = set()
+        for g in vox["parts_voxels"].values():
+            all_occ_union.update(g.keys())
+
+        holes: list[tuple[str, tuple[int, int, int], tuple[int, int, int], str]] = []
+        wrong_colors: list[tuple[str, tuple[int, int, int], tuple[int, int, int], str, list[str]]] = []
+
+        for limb, g in vox["parts_voxels"].items():
+            an = _build_limb_axis_nodes(specs[limb], S, 0.40)
+            lparts = [pt for pt in parts if pt["part_id"].startswith(limb + "_")]
+            tris_data = []
+            for pt in lparts:
+                vs = np.asarray(pt["vertices"], dtype=np.float64)
+                ts = np.asarray(pt["triangles"], dtype=np.int64)
+                v0, v1, v2 = vs[ts[:, 0]], vs[ts[:, 1]], vs[ts[:, 2]]
+                cr = np.cross(v1 - v0, v2 - v0)
+                nlen = np.linalg.norm(cr, axis=1, keepdims=True)
+                ns = np.where(nlen > 1e-12, cr / np.maximum(nlen, 1e-12), 0.0)
+                tris_data.append((pt["color"], v0, v1, v2, ns))
+
+            for (vx, vy, vz), exp_col in g.items():
+                xs = _cell_span(0, vx, S, (0.0, 0.0, 0.0), an)
+                ys = _cell_span(1, vy, S, (0.0, 0.0, 0.0), an)
+                zs = _cell_span(2, vz, S, (0.0, 0.0, 0.0), an)
+                for dx, dy, dz in _DIRS_6:
+                    nb = (vx + dx, vy + dy, vz + dz)
+                    # Only audit faces truly visible on the assembled whole character
+                    if nb in g or nb in all_occ_union:
+                        continue
+                    fc = np.array([
+                        xs[1] if dx > 0 else (xs[0] if dx < 0 else 0.5 * (xs[0] + xs[1])),
+                        ys[1] if dy > 0 else (ys[0] if dy < 0 else 0.5 * (ys[0] + ys[1])),
+                        zs[1] if dz > 0 else (zs[0] if dz < 0 else 0.5 * (zs[0] + zs[1])),
+                    ])
+                    fn = np.array([dx, dy, dz], dtype=np.float64)
+                    found_cols: list[str] = []
+                    for col, v0, v1, v2, ns in tris_data:
+                        m = (ns @ fn) > 0.98
+                        if not np.any(m):
+                            continue
+                        d0 = np.abs((v0[m] - fc) @ fn)
+                        m2 = d0 < 0.05
+                        if not np.any(m2):
+                            continue
+                        a, b, c = v0[m][m2], v1[m][m2], v2[m][m2]
+                        ab = b - a
+                        ac = c - a
+                        ap = fc - a
+                        d00 = np.einsum("ij,ij->i", ab, ab)
+                        d01 = np.einsum("ij,ij->i", ab, ac)
+                        d11 = np.einsum("ij,ij->i", ac, ac)
+                        d20 = np.einsum("ij,ij->i", ap, ab)
+                        d21 = np.einsum("ij,ij->i", ap, ac)
+                        denom = d00 * d11 - d01 * d01
+                        ok = denom > 1e-12
+                        u = np.where(ok, (d11 * d20 - d01 * d21) / np.where(ok, denom, 1.0), -1.0)
+                        w = np.where(ok, (d00 * d21 - d01 * d20) / np.where(ok, denom, 1.0), -1.0)
+                        if np.any((u >= -1e-4) & (w >= -1e-4) & (u + w <= 1.0 + 1e-4)):
+                            found_cols.append(col)
+                    if not found_cols:
+                        holes.append((limb, (vx, vy, vz), (dx, dy, dz), exp_col))
+                    elif exp_col not in found_cols:
+                        wrong_colors.append((limb, (vx, vy, vz), (dx, dy, dz), exp_col, found_cols))
+
+        self.assertEqual(holes, [], f"[{label}] exterior skin holes found: {holes[:10]}")
+        self.assertEqual(wrong_colors, [], f"[{label}] wrong-color exterior faces found: {wrong_colors[:10]}")
+
+    def test_all_5_presets_and_7ey7_equivalent_zero_exterior_holes_and_color_warp(self) -> None:
+        for preset_id in MINECRAFT_PRESETS:
+            with self.subTest(preset=preset_id):
+                self._assert_zero_exterior_holes_and_color_warp(
+                    skin_bytes=None,
+                    preset_id=preset_id,
+                    label=f"preset:{preset_id}",
+                )
+        with self.subTest(fixture="7ey7_equivalent"):
+            self._assert_zero_exterior_holes_and_color_warp(
+                skin_bytes=_make_7ey7_equivalent_skin(),
+                preset_id=None,
+                label="7ey7_equivalent",
+            )
+
     def test_all_5_studio_templates_balanced_and_manifold(self) -> None:
         templates = {t["id"]: t for t in get_studio_templates()}
         for tpl_id in STUDIO_TEMPLATES:
