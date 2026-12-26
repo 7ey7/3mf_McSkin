@@ -108,7 +108,13 @@ def _compute_combined_bbox(parts):
     ]
 
 
-def _validate_part_list(parts):
+def _validate_part_list(
+    parts,
+    nozzle_mm=0.4,
+    density_g_cm3=1.24,
+    outer_walls=2,
+    infill_ratio=0.15,
+):
     all_watertight = len(parts) > 0
     all_orientable = len(parts) > 0
     total_boundary = 0
@@ -122,7 +128,14 @@ def _validate_part_list(parts):
     for part in parts:
         verts = part.get("vertices") or []
         tris = part.get("triangles") or []
-        stats = validate_mesh_manifold(verts, tris)
+        stats = validate_mesh_manifold(
+            verts,
+            tris,
+            nozzle_mm=nozzle_mm,
+            outer_walls=outer_walls,
+            infill_ratio=infill_ratio,
+            density_g_cm3=density_g_cm3,
+        )
         b_edges = int(stats.get("boundary_edges", 0))
         nm_edges = int(stats.get("non_manifold_edges", 0))
         deg_tris = int(stats.get("degenerate_triangles", 0))
@@ -164,13 +177,27 @@ def _compute_printability(
     nozzle_mm=0.4,
     material="PLA",
 ):
-    asm = _validate_part_list(assembled_parts)
-    bed = _validate_part_list(print_bed_parts)
-
     dfm = analyze_fdm_dfm(
         print_bed_parts,
         nozzle_mm=float(nozzle_mm),
         material=str(material or "PLA"),
+    )
+
+    outer_walls = 2
+    infill_ratio = 0.15
+    asm = _validate_part_list(
+        assembled_parts,
+        nozzle_mm=float(dfm["nozzle_mm"]),
+        density_g_cm3=float(dfm["density_g_cm3"]),
+        outer_walls=outer_walls,
+        infill_ratio=infill_ratio,
+    )
+    bed = _validate_part_list(
+        print_bed_parts,
+        nozzle_mm=float(dfm["nozzle_mm"]),
+        density_g_cm3=float(dfm["density_g_cm3"]),
+        outer_walls=outer_walls,
+        infill_ratio=infill_ratio,
     )
 
     connector_counts = {}
@@ -203,8 +230,8 @@ def _compute_printability(
     }
 
     vol_cm3 = asm["total_volume_mm3"] / 1000.0
-    solid_g = round(vol_cm3 * float(dfm["density_g_cm3"]), 2)
-    est_g = round(solid_g * 0.35, 2)
+    solid_g = round(asm["solid_weight_g"], 2)
+    est_g = round(asm["estimated_weight_g"], 2)
 
     return {
         "is_watertight": bool(asm["is_watertight"] and bed["is_watertight"]),
@@ -224,6 +251,8 @@ def _compute_printability(
         "total_volume_cm3": round(vol_cm3, 2),
         "solid_weight_g": solid_g,
         "estimated_weight_g": est_g,
+        "outer_walls": outer_walls,
+        "infill_pct": int(round(infill_ratio * 100)),
         "material": dfm["material"],
         "nozzle_mm": dfm["nozzle_mm"],
         "dfm": dfm,

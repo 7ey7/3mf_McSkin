@@ -30,6 +30,9 @@ CONTENT_TYPE_3MF_MODEL = "application/vnd.ms-package.3dmanufacturing-3dmodel+xml
 
 PLA_DENSITY_G_PER_CM3 = 1.24
 EFFECTIVE_PLA_FILL_RATIO = 0.35
+DEFAULT_OUTER_WALLS = 2
+DEFAULT_INFILL_RATIO = 0.15
+DEFAULT_NOZZLE_MM = 0.4
 DEGENERATE_AREA_EPS = 1e-12
 DEFAULT_COLOR = "#CCCCCC"
 
@@ -199,9 +202,39 @@ def repair_and_clean_mesh(
     return clean_verts, clean_tris
 
 
+def estimate_fdm_effective_volume_mm3(
+    volume_mm3: float,
+    surface_area_mm2: float,
+    min_bbox_dim_mm: float | None = None,
+    nozzle_mm: float = DEFAULT_NOZZLE_MM,
+    outer_walls: int = DEFAULT_OUTER_WALLS,
+    infill_ratio: float = DEFAULT_INFILL_RATIO,
+) -> float:
+    """Estimate printed filament volume (mm^3) for N outer walls + infill_ratio."""
+    vol = max(0.0, float(volume_mm3))
+    if vol <= 0.0:
+        return 0.0
+    infill = max(0.0, min(1.0, float(infill_ratio)))
+    t_shell = max(0.0, float(outer_walls)) * max(0.05, float(nozzle_mm))
+    if t_shell <= 0.0:
+        return vol * infill
+    if min_bbox_dim_mm is not None and float(min_bbox_dim_mm) <= 2.0 * t_shell:
+        inner_ratio = 0.0
+    elif surface_area_mm2 <= 0.0:
+        inner_ratio = 1.0
+    else:
+        r_h = (3.0 * vol) / float(surface_area_mm2)
+        inner_ratio = max(0.0, 1.0 - t_shell / r_h) ** 3
+    return vol * (1.0 - (1.0 - infill) * inner_ratio)
+
+
 def validate_mesh_manifold(
     vertices: list[list[float]] | np.ndarray,
     triangles: list[list[int]] | np.ndarray,
+    nozzle_mm: float = DEFAULT_NOZZLE_MM,
+    outer_walls: int = DEFAULT_OUTER_WALLS,
+    infill_ratio: float = DEFAULT_INFILL_RATIO,
+    density_g_cm3: float = PLA_DENSITY_G_PER_CM3,
 ) -> dict[str, Any]:
     """Validate watertightness, orientable 2-manifoldness, signed volume, bbox, and PLA weights."""
     verts = np.asarray(vertices, dtype=np.float64) if len(vertices) > 0 else np.empty((0, 3), dtype=np.float64)
@@ -232,6 +265,7 @@ def validate_mesh_manifold(
     undirected_counts: dict[tuple[int, int], int] = defaultdict(int)
     degenerate_triangles = 0
     signed_volume_mm3 = 0.0
+    surface_area_mm2 = 0.0
 
     n_verts = verts.shape[0]
     for t_idx in range(tris.shape[0]):
@@ -248,6 +282,8 @@ def validate_mesh_manifold(
         area = 0.5 * float(np.linalg.norm(cross))
         if area < DEGENERATE_AREA_EPS:
             degenerate_triangles += 1
+        else:
+            surface_area_mm2 += area
 
         signed_volume_mm3 += float(np.dot(v0, np.cross(v1, v2))) / 6.0
 
@@ -279,8 +315,18 @@ def validate_mesh_manifold(
         and signed_volume_mm3 > 0.0
     )
 
-    solid_weight_g = (max(0.0, signed_volume_mm3) / 1000.0) * PLA_DENSITY_G_PER_CM3
-    estimated_weight_g = solid_weight_g * EFFECTIVE_PLA_FILL_RATIO
+    vol_pos = max(0.0, signed_volume_mm3)
+    min_bbox_dim = min(bbox_mm["size"]) if verts.shape[0] > 0 else 0.0
+    eff_vol_mm3 = estimate_fdm_effective_volume_mm3(
+        vol_pos,
+        surface_area_mm2,
+        min_bbox_dim_mm=min_bbox_dim,
+        nozzle_mm=nozzle_mm,
+        outer_walls=outer_walls,
+        infill_ratio=infill_ratio,
+    )
+    solid_weight_g = (vol_pos / 1000.0) * float(density_g_cm3)
+    estimated_weight_g = (eff_vol_mm3 / 1000.0) * float(density_g_cm3)
 
     return {
         "is_watertight": bool(is_watertight),
@@ -289,6 +335,8 @@ def validate_mesh_manifold(
         "non_manifold_edges": int(non_manifold_edges),
         "degenerate_triangles": int(degenerate_triangles),
         "signed_volume_mm3": float(signed_volume_mm3),
+        "surface_area_mm2": float(surface_area_mm2),
+        "effective_volume_mm3": float(eff_vol_mm3),
         "bbox_mm": bbox_mm,
         "estimated_weight_g": float(estimated_weight_g),
         "solid_weight_g": float(solid_weight_g),
@@ -655,7 +703,7 @@ def export_color_pack_zip(
         f"Total Parts: {len(parts)}",
         f"Total Filament Colors: {len(color_entries)}",
         f"Total Volume: {total_volume_mm3:.2f} mm^3",
-        f"Estimated Print Weight (35% PLA): {total_est_g:.2f} g (solid: {total_solid_g:.2f} g)",
+        f"Estimated Print Weight (2 walls, 15% infill PLA): {total_est_g:.2f} g (solid: {total_solid_g:.2f} g)",
         "",
         "FILAMENT SWAP / COLOR PLATE TABLE",
         "-" * 54,
@@ -691,7 +739,7 @@ def export_color_pack_zip(
             "GLUE-FREE ASSEMBLY TIPS",
             "-" * 54,
             "1. Print each numbered .3mf plate separately using the listed filament color.",
-            "2. Recommended baseline settings: 0.20 mm layer height, 3 walls, 15-20% gyroid infill.",
+            "2. Recommended baseline settings: 0.20 mm layer height, 2 outer walls, 15% gyroid infill.",
             "3. Enable slight elephant's foot compensation (0.10-0.15 mm) so base sockets stay true.",
             "4. Remove brims cleanly and test-fit male pegs / dovetails before final snap-in.",
             "5. Align chamfered entry tips straight into their mating sockets and press evenly until seated.",
@@ -910,6 +958,8 @@ def parse_and_verify_3mf(data: bytes) -> dict[str, Any]:
                                 "non_manifold_edges": 0,
                                 "degenerate_triangles": 0,
                                 "signed_volume_mm3": 0.0,
+                                "surface_area_mm2": 0.0,
+                                "effective_volume_mm3": 0.0,
                                 "bbox_mm": {
                                     "min": [0.0, 0.0, 0.0],
                                     "max": [0.0, 0.0, 0.0],

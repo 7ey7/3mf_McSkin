@@ -15,6 +15,7 @@ from backend.export_3mf import (
     FDM_MATERIAL_PROFILES,
     MATERIAL_NS,
     analyze_fdm_dfm,
+    estimate_fdm_effective_volume_mm3,
     export_3mf_bytes,
     export_color_pack_zip,
     export_stl_bytes,
@@ -134,8 +135,30 @@ class TestRepairAndCleanMesh(unittest.TestCase):
         self.assertEqual(stats["non_manifold_edges"], 0)
         self.assertEqual(stats["degenerate_triangles"], 0)
         self.assertAlmostEqual(stats["signed_volume_mm3"], 6000.0, places=5)
+        self.assertAlmostEqual(stats["surface_area_mm2"], 2200.0, places=5)
         self.assertAlmostEqual(stats["solid_weight_g"], 6.0 * 1.24, places=5)
-        self.assertAlmostEqual(stats["estimated_weight_g"], 6.0 * 1.24 * 0.35, places=5)
+        expected_eff_vol = estimate_fdm_effective_volume_mm3(6000.0, 2200.0, 10.0)
+        self.assertAlmostEqual(stats["effective_volume_mm3"], expected_eff_vol, places=5)
+        self.assertAlmostEqual(stats["estimated_weight_g"], (expected_eff_vol / 1000.0) * 1.24, places=5)
+
+    def test_fdm_weight_estimate_2_walls_15_infill(self) -> None:
+        # Thin 1.2 mm plate (<= 2 * 0.8 mm walls) prints 100% solid.
+        thin_v, thin_t = make_box(0.0, 0.0, 0.0, 20.0, 20.0, 1.2)
+        thin_stats = validate_mesh_manifold(thin_v, thin_t, nozzle_mm=0.4, outer_walls=2, infill_ratio=0.15)
+        self.assertAlmostEqual(thin_stats["estimated_weight_g"], thin_stats["solid_weight_g"], places=5)
+
+        # Large 100 mm cube matches exact shell + 15% core volume (~19% effective fill, well below flat 35%).
+        big_v, big_t = make_box(0.0, 0.0, 0.0, 100.0, 100.0, 100.0)
+        big_04 = validate_mesh_manifold(big_v, big_t, nozzle_mm=0.4, outer_walls=2, infill_ratio=0.15)
+        exact_core = (100.0 - 2.0 * 0.8) ** 3
+        exact_eff_mm3 = (100.0 ** 3 - exact_core) + 0.15 * exact_core
+        self.assertAlmostEqual(big_04["effective_volume_mm3"], exact_eff_mm3, places=3)
+        self.assertAlmostEqual(big_04["estimated_weight_g"], (exact_eff_mm3 / 1000.0) * 1.24, places=4)
+        self.assertLess(big_04["estimated_weight_g"], big_04["solid_weight_g"] * 0.25)
+
+        # Larger 0.8 mm nozzle creates thicker 2-wall shell -> higher estimated mass.
+        big_08 = validate_mesh_manifold(big_v, big_t, nozzle_mm=0.8, outer_walls=2, infill_ratio=0.15)
+        self.assertGreater(big_08["estimated_weight_g"], big_04["estimated_weight_g"])
 
     def test_empty_mesh_repair(self) -> None:
         v, t = repair_and_clean_mesh([], [])

@@ -480,7 +480,7 @@ export class Viewer3D {
           const d = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
           if (this._pinchDist > 4) {
             const factor = this._pinchDist / Math.max(4, d);
-            this.camGoalDist = Math.max(20, Math.min(1200, this.camGoalDist * factor));
+            this.camGoalDist = Math.max(20, Math.min(2200, this.camGoalDist * factor));
             this.requestRender();
           }
           this._pinchDist = d;
@@ -538,7 +538,7 @@ export class Viewer3D {
       e.preventDefault();
       const delta = Math.sign(e.deltaY);
       const factor = delta > 0 ? 1.12 : 0.89;
-      this.camGoalDist = Math.max(18, Math.min(1200, this.camGoalDist * factor));
+      this.camGoalDist = Math.max(18, Math.min(2200, this.camGoalDist * factor));
       this.requestRender();
     };
 
@@ -738,7 +738,7 @@ export class Viewer3D {
     const dist = Math.max(45, (radius / Math.sin(fov * 0.5)) * 1.18);
 
     this.camGoalTarget = [cx, cy, cz];
-    this.camGoalDist = Math.min(950, dist);
+    this.camGoalDist = Math.min(1800, dist);
     if (immediate) {
       this.camTarget = [...this.camGoalTarget];
       this.camDist = this.camGoalDist;
@@ -1286,7 +1286,7 @@ export class Viewer3D {
 
     const aspect = w / h;
     const eye = this._getEyePos(this.camTheta, this.camPhi, this.camDist, this.camTarget);
-    const proj = mat4Perspective((40 * Math.PI) / 180, aspect, 1.0, 4000.0);
+    const proj = mat4Perspective((40 * Math.PI) / 180, aspect, 1.0, 6000.0);
     const view = mat4LookAt(eye, this.camTarget, [0, 0, 1]);
     const vp = mat4Multiply(proj, view);
     this.lastVP = vp;

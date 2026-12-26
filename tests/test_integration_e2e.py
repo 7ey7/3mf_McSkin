@@ -1665,6 +1665,50 @@ class TestMultiColorConnectorPairingAndNoCollision(unittest.TestCase, TestIntegr
                 label="7ey7_equivalent",
             )
 
+    def test_7ey7_legs_slide_vertically_and_zero_loose_parts(self) -> None:
+        proj = build_minecraft_3mf_project(
+            skin_bytes=_make_7ey7_equivalent_skin(),
+            preset_id=None,
+            options={
+                "voxel_size_mm": 2.5,
+                "max_colors": 12,
+                "color_tolerance": 32.0,
+                "include_outer_layer": True,
+                "outer_layer_scale": 0.40,
+                "separate_by_color": True,
+                "articulated_limbs": True,
+                "clearance_mm": 0.20,
+                "connector_type": "auto",
+            },
+        )
+        parts = proj["assembled_parts"]
+        self.assertEqual([p["part_id"] for p in parts if not p.get("connectors")], [])
+        for limb in ("Right_Leg", "Left_Leg"):
+            pants = next(
+                p for p in parts
+                if p["part_id"].startswith(limb + "_") and p["color"] == "#1A1A1A"
+            )
+            shoe = next(
+                p for p in parts
+                if p["part_id"].startswith(limb + "_") and p["color"] == "#F2F2F2" and len(p["vertices"]) > 100
+            )
+            # Between pants & shoe, the joint MUST be vertical ([0,0,±1]), whether snap_peg or tenon_mortise!
+            leg_joint = [
+                c for c in pants["connectors"]
+                if c.get("name", "") not in ("Right Hip Socket", "Left Hip Socket")
+                and c.get("type") in ("snap_peg", "tenon_mortise")
+                and abs(round(float(c["axis"][2]))) == 1
+                and round(float(c["axis"][0])) == 0
+                and round(float(c["axis"][1])) == 0
+            ]
+            self.assertGreaterEqual(len(leg_joint), 1, f"{limb} pants missing vertical joint: {pants['connectors']}")
+            shoe_vert = [
+                c for c in shoe["connectors"]
+                if c.get("type") in ("snap_peg", "tenon_mortise")
+                and abs(round(float(c["axis"][2]))) == 1
+            ]
+            self.assertGreaterEqual(len(shoe_vert), 1, f"{limb} shoe missing vertical mate: {shoe['connectors']}")
+
     def test_all_5_studio_templates_balanced_and_manifold(self) -> None:
         templates = {t["id"]: t for t in get_studio_templates()}
         for tpl_id in STUDIO_TEMPLATES:

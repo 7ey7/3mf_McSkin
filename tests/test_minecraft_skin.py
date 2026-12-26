@@ -978,6 +978,82 @@ class TestArticulatedJointsAndInteriorFill(unittest.TestCase):
                 self.assertEqual(ho[(vx, vy, 24)], "#FF5F08")
                 self.assertNotIn((vx, vy, 23), ho)
 
+    @unittest.skipUnless(_voxel_cad_available(), "backend.voxel_cad not yet created")
+    def test_height_range_50mm_to_350mm_watertight_and_matched_joints(self) -> None:
+        joint_pairs = (
+            ("Neck Joint", "Neck Socket"),
+            ("Right Shoulder Joint", "Right Shoulder Socket"),
+            ("Left Shoulder Joint", "Left Shoulder Socket"),
+            ("Right Hip Joint", "Right Hip Socket"),
+            ("Left Hip Joint", "Left Hip Socket"),
+        )
+        cases = (
+            ("classic_adventurer", False),
+            ("cyber_bot", True),
+        )
+        for target_h in (50.0, 350.0):
+            voxel_size = target_h / 32.0
+            for preset_id, slim_arms in cases:
+                proj = build_minecraft_3mf_project(
+                    preset_id=preset_id,
+                    options={
+                        "voxel_size_mm": voxel_size,
+                        "max_colors": 12,
+                        "color_tolerance": 32.0,
+                        "include_outer_layer": True,
+                        "outer_layer_scale": 0.40,
+                        "separate_by_color": True,
+                        "articulated_limbs": True,
+                        "slim_arms": slim_arms,
+                        "clearance_mm": 0.20,
+                        "connector_type": "auto",
+                    },
+                )
+                self.assertAlmostEqual(
+                    float(proj["skin_info"]["height_mm"]),
+                    target_h,
+                    places=2,
+                    msg=f"{preset_id} at {target_h} mm was clamped",
+                )
+                parts = proj["assembled_parts"]
+                self.assertGreater(len(parts), 6)
+
+                min_z = min(v[2] for p in parts for v in p["vertices"])
+                max_z = max(v[2] for p in parts for v in p["vertices"])
+                z_height = max_z - min_z
+                # Allow 2nd-layer relief overhang (up to ~0.40 * 2 * voxel_size)
+                self.assertGreaterEqual(z_height, target_h - 0.5, f"{preset_id} too short at {target_h} mm")
+                self.assertLessEqual(z_height, target_h + voxel_size * 1.0, f"{preset_id} too tall at {target_h} mm")
+
+                loose = []
+                male_conns: dict[str, dict] = {}
+                female_conns: dict[str, dict] = {}
+                for p in parts:
+                    b, nm, vol = _check_manifold_quick(p["vertices"], p["triangles"])
+                    self.assertEqual(b, 0, f"Boundary edges on {preset_id}@{target_h}: {p['part_id']}")
+                    self.assertEqual(nm, 0, f"Non-manifold edges on {preset_id}@{target_h}: {p['part_id']}")
+                    self.assertGreater(vol, 0.0, f"Non-positive volume on {preset_id}@{target_h}: {p['part_id']}")
+                    conns = p.get("connectors") or []
+                    if not conns:
+                        loose.append(p["part_id"])
+                    for c in conns:
+                        cname = str(c.get("name", ""))
+                        if c.get("role") == "male" and cname:
+                            male_conns[cname] = c
+                        elif c.get("role") == "female" and cname:
+                            female_conns[cname] = c
+                self.assertEqual(loose, [], f"Loose parts on {preset_id}@{target_h}: {loose}")
+
+                for mname, fname in joint_pairs:
+                    self.assertIn(mname, male_conns, f"Missing male {mname} on {preset_id}@{target_h}")
+                    self.assertIn(fname, female_conns, f"Missing female {fname} on {preset_id}@{target_h}")
+                    self.assertAlmostEqual(
+                        float(male_conns[mname]["radius_mm"]),
+                        float(female_conns[fname]["radius_mm"]),
+                        delta=0.01,
+                        msg=f"radius_mm mismatch on {preset_id}@{target_h} {mname}/{fname}",
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

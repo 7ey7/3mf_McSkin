@@ -676,6 +676,73 @@ def _mesh_uniform_voxels(
     return cv, ct
 
 
+def _effective_tenon_clearance(
+    clearance_mm: float,
+    stem_cells: dict[tuple[int, int, int], int] | set[tuple[int, int, int]],
+    axis: tuple[int, int, int],
+) -> float:
+    """
+    Boost per-side clearance for small voxel tenon plugs where 4 FDM nozzle corners
+    tighten the mating mortise pocket (1-2 cross-section cells: +0.10 mm, 3-4: +0.06 mm,
+    larger: +0.03 mm).
+    """
+    ax_idx = 0 if axis[0] != 0 else (1 if axis[1] != 0 else 2)
+    u_idx, v_idx = [i for i in range(3) if i != ax_idx]
+    cross_n = len({(p[u_idx], p[v_idx]) for p in stem_cells})
+    small_boost = 0.10 if cross_n <= 2 else (0.06 if cross_n <= 4 else 0.03)
+    return max(0.05, float(clearance_mm)) + small_boost
+
+
+def _effective_collar_clearance(r_m: float, clearance_mm: float) -> float:
+    """
+    Boost radial clearance smoothly on small snap pegs/dovetails (r_m < 2.2 mm)
+    so small FDM holes remain effortless to assemble without snapping pegs.
+    """
+    small_boost = max(0.0, min(0.10, (2.2 - float(r_m)) * 0.08))
+    return max(0.05, float(clearance_mm)) + small_boost
+
+
+def _is_linearly_slide_free(
+    moving: set[tuple[int, int, int]],
+    obstacle: set[tuple[int, int, int]],
+    axis: tuple[int, int, int],
+) -> bool:
+    """
+    Exact O(|moving| + |obstacle|) check: can ``moving`` translate rigidly to
+    +infinity along ``axis`` without colliding with any voxel in ``obstacle``?
+    """
+    if not moving or not obstacle:
+        return True
+    ax_idx = 0 if axis[0] != 0 else (1 if axis[1] != 0 else 2)
+    ax_sign = axis[ax_idx]
+    u_idx, v_idx = [i for i in range(3) if i != ax_idx]
+
+    obs_ext: dict[tuple[int, int], int] = {}
+    if ax_sign > 0:
+        for p in obstacle:
+            key = (p[u_idx], p[v_idx])
+            w = p[ax_idx]
+            prev = obs_ext.get(key)
+            if prev is None or w > prev:
+                obs_ext[key] = w
+        for p in moving:
+            prev = obs_ext.get((p[u_idx], p[v_idx]))
+            if prev is not None and p[ax_idx] <= prev:
+                return False
+    else:
+        for p in obstacle:
+            key = (p[u_idx], p[v_idx])
+            w = p[ax_idx]
+            prev = obs_ext.get(key)
+            if prev is None or w < prev:
+                obs_ext[key] = w
+        for p in moving:
+            prev = obs_ext.get((p[u_idx], p[v_idx]))
+            if prev is not None and p[ax_idx] >= prev:
+                return False
+    return True
+
+
 def _mesh_subgrid_tenon_child(
     cap_voxels: set[tuple[int, int, int]],
     stem_cells: dict[tuple[int, int, int], int],  # voxel -> layer depth >= 1 (1 = just behind surface)
@@ -700,7 +767,7 @@ def _mesh_subgrid_tenon_child(
         return [], []
 
     S = float(voxel_size_mm)
-    tol = max(0.05, float(clearance_mm))
+    tol = _effective_tenon_clearance(clearance_mm, stem_cells, axis)
     origin = (float(origin_mm[0]), float(origin_mm[1]), float(origin_mm[2]))
 
     # Identify which world axis is W (along `axis`) and which two are U, V (lateral)
@@ -718,7 +785,7 @@ def _mesh_subgrid_tenon_child(
         for i in range(lo, hi + 1):
             c0, c1 = _cell_span(axis_k, i, S, origin, axis_nodes_mm)
             w = c1 - c0
-            t_loc = min(tol, 0.30 * w)
+            t_loc = min(tol, 0.32 * w)
             coords.extend([c0, c0 + t_loc, c1 - t_loc])
             last_hi = c1
         coords.append(last_hi)
@@ -739,7 +806,7 @@ def _mesh_subgrid_tenon_child(
     for p in cap_voxels:
         cap_by_w[p[ax_idx]].add((p[u_idx], p[v_idx]))
 
-    # Shorten the deepest stem slice by min(0.25, 0.20 * deepest_stem_width) along -axis
+    # Shorten the deepest stem slice by min(0.35, 0.22 * deepest_stem_width) along -axis
     # ONLY when no cap voxel shares that slice (never shrink an exterior skin cap face!).
     deepest_stem_w = S
     if stem_cells:
@@ -747,7 +814,7 @@ def _mesh_subgrid_tenon_child(
             deep_w = min(p[ax_idx] for p in stem_cells)
             d_lo, d_hi = _cell_span(ax_idx, deep_w, S, origin, axis_nodes_mm)
             deepest_stem_w = d_hi - d_lo
-            tip_pull = min(0.25, 0.20 * deepest_stem_w)
+            tip_pull = min(0.35, 0.22 * deepest_stem_w)
             tip_plane_idx = deep_w - min_c[ax_idx]
             if tip_plane_idx == 0 and deep_w not in cap_by_w:
                 node_coords[ax_idx][tip_plane_idx] += tip_pull
@@ -755,7 +822,7 @@ def _mesh_subgrid_tenon_child(
             deep_w = max(p[ax_idx] for p in stem_cells)
             d_lo, d_hi = _cell_span(ax_idx, deep_w, S, origin, axis_nodes_mm)
             deepest_stem_w = d_hi - d_lo
-            tip_pull = min(0.25, 0.20 * deepest_stem_w)
+            tip_pull = min(0.35, 0.22 * deepest_stem_w)
             tip_plane_idx = deep_w - min_c[ax_idx] + 1
             if tip_plane_idx == len(node_coords[ax_idx]) - 1 and deep_w not in cap_by_w:
                 node_coords[ax_idx][tip_plane_idx] -= tip_pull
@@ -1187,10 +1254,11 @@ def _connector_polygon_2d(
     is_mouth: bool = False,
 ) -> list[tuple[float, float]]:
     """Return CCW 2D profile polygon centered at (0, 0)."""
+    eff_tol = _effective_collar_clearance(r_m, clearance_mm)
     if connector_type == "dovetail":
         # Trapezoidal rail/slot footprint on contact plane
-        half_neck = r_m * 0.72 + (clearance_mm if role == "female" else 0.0)
-        half_len = r_m * 1.15 + (clearance_mm if role == "female" else 0.0)
+        half_neck = r_m * 0.72 + (eff_tol if role == "female" else 0.0)
+        half_len = r_m * 1.15 + (eff_tol if role == "female" else 0.0)
         if is_mouth and role == "female":
             half_neck += 0.22
             half_len += 0.22
@@ -1206,7 +1274,7 @@ def _connector_polygon_2d(
             (-half_neck, -half_len + ch),
         ]
     # Octagonal chamfered-square snap peg (with teardrop peak & chamfer lead-in on female)
-    r = r_m + (clearance_mm if role == "female" else 0.0)
+    r = r_m + (eff_tol if role == "female" else 0.0)
     return _snap_oct_ring(r, role=role, is_mouth=is_mouth)
 
 
@@ -1220,10 +1288,10 @@ def _connector_rings_local(
     """
     Return ordered loft rings ``[(z_local, poly_2d), ...]`` starting at z_local=0.
     For ``role == 'male'``, z_local increases from 0 -> +length_mm (outward).
-    For ``role == 'female'``, z_local decreases from 0 -> -(length_mm + 0.35) (inward).
+    For ``role == 'female'``, z_local decreases from 0 -> -(length_mm + max(0.40, eff_tol + 0.15)) (inward).
     """
     L = max(0.8, float(length_mm))
-    tol = max(0.05, float(clearance_mm))
+    eff_tol = _effective_collar_clearance(r_m, clearance_mm)
 
     def _rect8(hx: float, hy: float) -> list[tuple[float, float]]:
         ch = min(0.28, 0.25 * min(hx, hy))
@@ -1250,16 +1318,16 @@ def _connector_rings_local(
                 (d_depth, _rect8(max(0.35, head - 0.20), max(0.35, hlen - 0.20))),
             ]
         # female dovetail slot (wider inside than neck opening)
-        d_f = d_depth + tol
+        d_f = d_depth + eff_tol
         return [
-            (0.0, _rect8(neck + tol + 0.22, hlen + tol + 0.22)),
-            (-min(0.30, 0.22 * d_f), _rect8(neck + tol, hlen + tol)),
-            (-d_f, _rect8(head + tol, hlen + tol)),
+            (0.0, _rect8(neck + eff_tol + 0.22, hlen + eff_tol + 0.22)),
+            (-min(0.30, 0.22 * d_f), _rect8(neck + eff_tol, hlen + eff_tol)),
+            (-d_f, _rect8(head + eff_tol, hlen + eff_tol)),
         ]
 
     # Snap peg (default)
     if role == "male":
-        ridge = min(0.10, 0.08 * r_m)
+        ridge = min(0.085, 0.055 * r_m)
         ch = min(0.55, 0.25 * L, 0.35 * r_m)
         tip_r = max(0.30, r_m - ch)
         return [
@@ -1271,10 +1339,10 @@ def _connector_rings_local(
             (L, _snap_oct_ring(tip_r, "male")),
         ]
     # female snap socket (with teardrop bridge-sag relief & elephant's-foot lead-in chamfer)
-    r_f = r_m + tol
-    L_f = L + 0.35
+    r_f = r_m + eff_tol
+    L_f = L + max(0.40, eff_tol + 0.15)
     groove = min(0.12, 0.10 * r_m)
-    mouth_ch = min(0.40, 0.24 * L_f)
+    mouth_ch = min(0.36, 0.24 * L_f)
     return [
         (0.0, _snap_oct_ring(r_f, "female", is_mouth=True)),
         (-mouth_ch, _snap_oct_ring(r_f, "female")),
@@ -1650,12 +1718,13 @@ def _stitch_planar_connector(
     """
     ctype = "dovetail" if connector_type == "dovetail" else "snap_peg"
     t1, t2, nn = _basis_from_normal(normal)
+    eff_tol = _effective_collar_clearance(r_m, clearance_mm)
 
     if role == "female":
         if ctype == "dovetail":
-            req_outer_r = float(r_m) * 1.22 + float(clearance_mm) + 0.28
+            req_outer_r = float(r_m) * 1.22 + eff_tol + 0.28
         else:
-            req_outer_r = float(r_m) + float(clearance_mm) + 0.42
+            req_outer_r = float(r_m) + eff_tol + 0.38
     else:
         req_outer_r = (float(r_m) * 1.15 if ctype == "dovetail" else float(r_m)) + 0.15
 
@@ -1700,9 +1769,9 @@ def _stitch_planar_connector(
                 continue
             max_inner_r = min_bound - 0.30
             if ctype == "dovetail":
-                max_r = (max_inner_r - (clearance_mm + 0.25 if role == "female" else 0.0)) / 1.22
+                max_r = (max_inner_r - (eff_tol + 0.25 if role == "female" else 0.0)) / 1.22
             else:
-                max_r = max_inner_r - (clearance_mm + 0.30 if role == "female" else 0.0)
+                max_r = max_inner_r - (eff_tol + 0.28 if role == "female" else 0.0)
             r_eff = min(float(r_m), max_r)
             if exact_r_m and r_eff < float(r_m) - 1e-4:
                 continue
@@ -1777,7 +1846,7 @@ def _stitch_planar_connector(
             "type": ctype,
             "role": role,
             "axis": [round(float(nn[0]), 6), round(float(nn[1]), 6), round(float(nn[2]), 6)],
-            "clearance_mm": round(float(clearance_mm), 4),
+            "clearance_mm": round(float(_effective_collar_clearance(r_eff, clearance_mm)), 4),
             "radius_mm": round(float(r_eff), 3),
             "length_mm": round(float(actual_depth), 3),
             "center_mm": [round(float(c_on_plane[0]), 3), round(float(c_on_plane[1]), 3), round(float(c_on_plane[2]), 3)],
@@ -2280,13 +2349,14 @@ def _mesh_region_blind_subgrid(
         axis_hi_off[ak][ci] = max(axis_hi_off[ak].get(ci, 0.0), hi_c)
 
     if stem_set and tenon_axis is not None:
+        eff_stem_tol = _effective_tenon_clearance(tol, stem_set, tenon_axis)
         t_ax = 0 if tenon_axis[0] != 0 else (1 if tenon_axis[1] != 0 else 2)
         t_u, t_v = [k for k in range(3) if k != t_ax]
         for p in stem_set:
             u0, u1 = _cell_span(t_u, p[t_u], S, origin, axis_nodes_mm)
             v0, v1 = _cell_span(t_v, p[t_v], S, origin, axis_nodes_mm)
-            lu = min(tol, 0.30 * (u1 - u0))
-            lv = min(tol, 0.30 * (v1 - v0))
+            lu = min(eff_stem_tol, 0.32 * (u1 - u0))
+            lv = min(eff_stem_tol, 0.32 * (v1 - v0))
             _register_split(t_u, p[t_u], lu, lu)
             _register_split(t_v, p[t_v], lv, lv)
 
@@ -2917,13 +2987,13 @@ def separate_voxels_by_color_glue_free(
             a0, a1 = _cell_span(ax_i, p0[ax_i], S, origin, axis_nodes_mm)
             uw, vw, aw = u1 - u0, v1 - v0, a1 - a0
             depth = 0.44 * aw
-            m_u = max(0.25, min(0.32 * uw, 0.5 * uw - tol - 0.20))
-            m_v = max(0.25, min(0.32 * vw, 0.5 * vw - tol - 0.20))
+            m_u = max(0.20, min(0.18 * uw, 0.45))
+            m_v = max(0.20, min(0.18 * vw, 0.45))
             pocket_u = max(0.15, uw - 2.0 * m_u)
             pocket_v = max(0.15, vw - 2.0 * m_v)
-            tol_u = min(tol, 0.28 * pocket_u)
-            tol_v = min(tol, 0.28 * pocket_v)
-            t_len = max(0.18, depth - min(0.18, 0.24 * depth))
+            tol_u = min(tol + 0.10, 0.24 * pocket_u)
+            tol_v = min(tol + 0.10, 0.24 * pocket_v)
+            t_len = max(0.22, depth - max(0.26, 0.25 * depth))
             parent["blind_mortises"][p0] = {
                 "axis": axis,
                 "depth_mm": depth,
@@ -2940,12 +3010,13 @@ def separate_voxels_by_color_glue_free(
             used_blind_voxels.add(p0)
             max_depth = max(max_depth, t_len)
 
+        blind_tol = round(min(tol_u, tol_v), 4)
         depth_mm = round(max_depth, 3)
         child["connectors"].append({
             "type": "tenon_mortise",
             "role": "male",
             "axis": [float(neg[0]), float(neg[1]), float(neg[2])],
-            "clearance_mm": round(tol, 4),
+            "clearance_mm": blind_tol,
             "depth_mm": depth_mm,
             "voxel_count": len(selected),
             "partner_part_index": pi,
@@ -2955,7 +3026,7 @@ def separate_voxels_by_color_glue_free(
             "type": "tenon_mortise",
             "role": "female",
             "axis": [float(axis[0]), float(axis[1]), float(axis[2])],
-            "clearance_mm": round(tol, 4),
+            "clearance_mm": blind_tol,
             "depth_mm": depth_mm,
             "voxel_count": len(selected),
             "partner_part_index": ri,
@@ -2976,13 +3047,13 @@ def separate_voxels_by_color_glue_free(
         neg = _OPPOSITE_DIR[axis]
 
         # Track whether carving `remove_set` would starve any still-unattached child
+        # (including starving its last blind-mortise backing voxel!).
         def _would_starve(remove_set: set[tuple[int, int, int]]) -> bool:
             if not unattached:
                 return False
             new_pv = parent["voxels"] - remove_set
             for rj in unattached:
                 rvj = regions[rj]["voxels"]
-                # Count rj's full-carvable contacts into attached regions before & after
                 before = 0
                 after = 0
                 for pk in attached:
@@ -2992,16 +3063,12 @@ def separate_voxels_by_color_glue_free(
                         nd = _OPPOSITE_DIR[d]
                         for cvj in rvj:
                             p0 = (cvj[0] + nd[0], cvj[1] + nd[1], cvj[2] + nd[2])
-                            pb = (p0[0] + nd[0], p0[1] + nd[1], p0[2] + nd[2])
-                            if (
-                                p0 in interior_voxels
-                                and p0 not in protected_joint_voxels
-                                and pb not in protected_joint_voxels
-                            ):
-                                if p0 in pkv and pb in pkv:
-                                    before += 1
-                                if p0 in pkv_after and pb in pkv_after:
-                                    after += 1
+                            if p0 in protected_joint_voxels:
+                                continue
+                            if p0 in pkv and p0 not in used_blind_voxels and _can_blind_carve(p0, d):
+                                before += 1
+                            if p0 in pkv_after and p0 not in used_blind_voxels and _can_blind_carve(p0, d):
+                                after += 1
                 if before > 0 and after == 0:
                     return True
             return False
@@ -3077,12 +3144,13 @@ def separate_voxels_by_color_glue_free(
             )
             deep_wi = min(w_idxs) if axis[ax_i] > 0 else max(w_idxs)
             deep_span = _cell_span(ax_i, deep_wi, S, origin, axis_nodes_mm)
-            depth_mm = round(max(0.05, raw_depth_mm - min(0.25, 0.20 * (deep_span[1] - deep_span[0]))), 3)
+            depth_mm = round(max(0.05, raw_depth_mm - min(0.35, 0.22 * (deep_span[1] - deep_span[0]))), 3)
+            eff_tenon_tol = round(_effective_tenon_clearance(tol, child_stem, axis), 4)
             child["connectors"].append({
                 "type": "tenon_mortise",
                 "role": "male",
                 "axis": [float(neg[0]), float(neg[1]), float(neg[2])],
-                "clearance_mm": round(tol, 4),
+                "clearance_mm": eff_tenon_tol,
                 "depth_mm": depth_mm,
                 "voxel_count": len(child_stem),
                 "partner_part_index": pi,
@@ -3091,7 +3159,7 @@ def separate_voxels_by_color_glue_free(
                 "type": "tenon_mortise",
                 "role": "female",
                 "axis": [float(axis[0]), float(axis[1]), float(axis[2])],
-                "clearance_mm": round(tol, 4),
+                "clearance_mm": eff_tenon_tol,
                 "depth_mm": depth_mm,
                 "voxel_count": len(child_stem),
                 "partner_part_index": ri,
@@ -3105,6 +3173,7 @@ def separate_voxels_by_color_glue_free(
     if len(regions) > 1:
         attached_indices: list[int] = [0]
         remaining: list[int] = list(range(1, len(regions)))
+        placed_voxels: set[tuple[int, int, int]] = set(regions[0]["orig_voxels"])
         priority = {
             (0, 0, 1): 6,
             (0, -1, 0): 5,
@@ -3114,10 +3183,10 @@ def separate_voxels_by_color_glue_free(
             (0, 0, -1): 1,
         }
 
-        # Carvable-aware BFS attachment from largest core outward
+        # Slide-free & carvable-aware BFS attachment from largest core outward
         while remaining:
             best_pair: tuple[int, int, tuple[int, int, int], list[tuple[int, int, int]]] | None = None
-            best_score = (-1, -1, -1, -1, -1, -1, -1, -1)
+            best_score = (-1, -1, -1, -1, -1, -1, -1, -1, -1, -1)
             for ri in remaining:
                 rv = regions[ri]["voxels"]
                 for pi in attached_indices:
@@ -3128,6 +3197,8 @@ def separate_voxels_by_color_glue_free(
                         if not contacts:
                             continue
                         nd = _OPPOSITE_DIR[d]
+                        slide_free_placed = 1 if _is_linearly_slide_free(rv, placed_voxels, d) else 0
+                        slide_free_parent = 1 if _is_linearly_slide_free(rv, pv_orig, d) else 0
                         full_unprot = 0
                         blind_avail = 0
                         for cv in contacts:
@@ -3144,6 +3215,8 @@ def separate_voxels_by_color_glue_free(
                         )
                         has_open = 1 if exposed > 0 else 0
                         sc = (
+                            slide_free_placed,
+                            slide_free_parent,
                             1 if (full_unprot > 0 or blind_avail > 0) else 0,
                             has_open,
                             1 if full_unprot > 0 else 0,
@@ -3160,13 +3233,76 @@ def separate_voxels_by_color_glue_free(
             if best_pair is None:
                 ri = remaining.pop(0)
                 attached_indices.append(ri)
+                placed_voxels |= regions[ri]["orig_voxels"]
                 continue
+
+            # Trapped-Ring Auto-Splitter: if NO remaining region can slide cleanly onto
+            # placed_voxels along ANY cardinal axis, bisect a closed ring into slide-free halves!
+            if best_score[0] == 0:
+                ri_split = best_pair[0]
+                reg_s = regions[ri_split]
+                if len(reg_s["voxels"]) >= 6 and reg_s.get("_split_depth", 0) < 2:
+                    rv_s = reg_s["voxels"]
+                    best_cut: list[set[tuple[int, int, int]]] | None = None
+                    best_cut_score = (-1, -1)
+                    for ak in range(3):
+                        vals = [v[ak] for v in rv_s]
+                        lo_a, hi_a = min(vals), max(vals)
+                        if hi_a - lo_a < 1:
+                            continue
+                        mid_a = (lo_a + hi_a) // 2
+                        side_a = {v for v in rv_s if v[ak] <= mid_a}
+                        side_b = {v for v in rv_s if v[ak] > mid_a}
+                        if not side_a or not side_b:
+                            continue
+                        subs = _connected_components_6(side_a) + _connected_components_6(side_b)
+                        if len(subs) < 2:
+                            continue
+                        free_cnt = 0
+                        for sub in subs:
+                            if any(
+                                _find_best_contact_patch(sub, placed_voxels, d_c)
+                                and _is_linearly_slide_free(sub, placed_voxels, d_c)
+                                for d_c in _DIRS_6
+                            ):
+                                free_cnt += 1
+                        if free_cnt >= 1:
+                            csc = (free_cnt, -len(subs))
+                            if csc > best_cut_score:
+                                best_cut_score = csc
+                                best_cut = subs
+                    if best_cut is not None:
+                        next_depth = reg_s.get("_split_depth", 0) + 1
+                        col_s = reg_s["color"]
+                        # Replace ri_split in-place with first sub-region and append extras
+                        def _make_sub_reg(vox_sub: set[tuple[int, int, int]]) -> dict[str, Any]:
+                            return {
+                                "color": col_s,
+                                "voxels": set(vox_sub),
+                                "orig_voxels": set(vox_sub),
+                                "stem_cells": {},
+                                "tenon_axis": None,
+                                "blind_mortises": {},
+                                "blind_tenons": {},
+                                "parent_idx": None,
+                                "attach_axis": None,
+                                "explode_dir": [0.0, 0.0, 0.0],
+                                "connectors": [],
+                                "_split_depth": next_depth,
+                            }
+                        regions[ri_split] = _make_sub_reg(best_cut[0])
+                        for extra_sub in best_cut[1:]:
+                            new_ri = len(regions)
+                            regions.append(_make_sub_reg(extra_sub))
+                            remaining.append(new_ri)
+                        continue
 
             ri, pi, axis, contacts = best_pair
             remaining.remove(ri)
             attached_indices.append(ri)
             child = regions[ri]
             parent = regions[pi]
+            placed_voxels |= child["orig_voxels"]
             child["parent_idx"] = pi
             child["attach_axis"] = axis
             pe = parent["explode_dir"]
@@ -3205,12 +3341,15 @@ def separate_voxels_by_color_glue_free(
             parent_depth_probe = _measure_voxel_backing_depth(parent["voxels"], S, origin, c_mm_probe, neg, axis_nodes_mm=axis_nodes_mm)
 
             min_wall = max(0.8, 0.30 * S)
-            # Female socket lives in child and reaches len_pair + 0.35 mm inward
-            avail_len = min(6.0, child_depth_probe - min_wall - 0.35)
+            # Female socket lives in child and reaches len_pair + max(0.40, eff_tol + 0.15) inward
+            r_probe_est = min(3.0, max(1.05, 0.28 * min_rect_mm))
+            eff_tol_est = _effective_collar_clearance(r_probe_est, tol)
+            sock_extra_est = max(0.40, eff_tol_est + 0.15)
+            avail_len = min(6.0, child_depth_probe - min_wall - sock_extra_est)
             if is_dovetail_forced:
-                max_r_female = (0.5 * min_rect_mm - 0.32 - tol - 0.25) / 1.22
+                max_r_female = (0.5 * min_rect_mm - 0.32 - eff_tol_est - 0.25) / 1.22
             else:
-                max_r_female = 0.5 * min_rect_mm - 0.32 - tol - 0.42
+                max_r_female = 0.5 * min_rect_mm - 0.32 - eff_tol_est - 0.38
             r_pair = min(3.0, max(1.05, 0.28 * min_rect_mm), max_r_female)
 
             use_collar = False
@@ -3244,8 +3383,9 @@ def separate_voxels_by_color_glue_free(
                         pv_c[u_idx] = anchor_vox[u_idx] + du
                         pv_c[v_idx] = anchor_vox[v_idx] + dv
                         protected_joint_voxels.add((pv_c[0], pv_c[1], pv_c[2]))
-                sock_d_keep = avail_len + 0.35 + min_wall + 0.4
-                sock_pad = r_pair + tol + 0.65
+                sock_extra_pair = max(0.40, _effective_collar_clearance(r_pair, tol) + 0.15)
+                sock_d_keep = avail_len + sock_extra_pair + min_wall + 0.4
+                sock_pad = r_pair + _effective_collar_clearance(r_pair, tol) + 0.65
                 t1_c, t2_c, _ = _basis_from_normal(axis)
                 for vx, vy, vz in child["voxels"]:
                     x0, x1 = _cell_span(0, vx, S, origin, axis_nodes_mm)
@@ -3276,7 +3416,34 @@ def separate_voxels_by_color_glue_free(
                 })
                 continue
 
-            _apply_mechanism1_between(pi, ri, axis, contacts, remaining, attached_indices)
+            if not _apply_mechanism1_between(pi, ri, axis, contacts, remaining, attached_indices):
+                # Fallback: if earlier carvings exhausted this contact axis, retry other
+                # attached parents/axes (preferring slide-free axes first).
+                placed_before = placed_voxels - child["orig_voxels"]
+                alt_cands: list[tuple[int, int, int, tuple[int, int, int], list[tuple[int, int, int]]]] = []
+                for o_pi in attached_indices:
+                    if o_pi == ri:
+                        continue
+                    for o_d in _DIRS_6:
+                        if o_pi == pi and o_d == axis:
+                            continue
+                        o_contacts = _find_best_contact_patch(child["voxels"], regions[o_pi]["orig_voxels"], o_d)
+                        if not o_contacts:
+                            continue
+                        sf = 1 if _is_linearly_slide_free(child["voxels"], placed_before, o_d) else 0
+                        alt_cands.append((sf, len(o_contacts), o_pi, o_d, o_contacts))
+                alt_cands.sort(key=lambda item: (-item[0], -item[1], item[2]))
+                for _sf, _nc, o_pi, o_d, o_contacts in alt_cands:
+                    if _apply_mechanism1_between(o_pi, ri, o_d, o_contacts, remaining, attached_indices):
+                        child["parent_idx"] = o_pi
+                        child["attach_axis"] = o_d
+                        o_pe = regions[o_pi]["explode_dir"]
+                        child["explode_dir"] = [
+                            o_pe[0] + o_d[0] * step_mm,
+                            o_pe[1] + o_d[1] * step_mm,
+                            o_pe[2] + o_d[2] * step_mm,
+                        ]
+                        break
 
     def _mesh_region(reg: dict[str, Any]) -> tuple[list[list[float]], list[list[int]]]:
         if reg["blind_mortises"] or reg["blind_tenons"]:
@@ -3368,7 +3535,9 @@ def separate_voxels_by_color_glue_free(
 
         # Re-measure real backing depths AFTER all Mechanism 1 carvings and prior collar stitches
         min_wall_pair = max(0.8, 0.30 * S)
-        probe_r_f = pair["r_pair"] + tol + (0.18 if pair["connector_type"] == "snap_peg" else 0.0)
+        eff_tol_pair = _effective_collar_clearance(pair["r_pair"], tol)
+        sock_extra_pair = max(0.40, eff_tol_pair + 0.15)
+        probe_r_f = pair["r_pair"] + eff_tol_pair + (0.18 if pair["connector_type"] == "snap_peg" else 0.0)
         final_c_depth = _min_backing_depth_safe(regions[ri]["voxels"], cv, ct, pair["center_mm"], pair["axis"], probe_r_f)
         # Honor any opposing female extra_joint reservation inside child so Step 4b never eats its floor
         p_ax = pair["axis"]
@@ -3382,13 +3551,13 @@ def separate_voxels_by_color_glue_free(
                 dv_c = abs(_v_dot(rel_c, t2_pr))
                 if du_c <= (probe_r_f + ej_pad) and dv_c <= (probe_r_f + ej_pad):
                     span_dist = (ej_c[ax_k] - pair["center_mm"][ax_k]) * p_sign
-                    if 0.0 < span_dist < 40.0:
+                    if 0.0 < span_dist < max(40.0, 14.0 * S):
                         allowed_by_ej = span_dist - ej_keep_d
                         if allowed_by_ej < final_c_depth:
                             final_c_depth = max(0.0, allowed_by_ej)
 
         final_p_depth = _min_backing_depth_safe(regions[pi]["voxels"], pv, pt, pair["center_mm"], pair["neg"], pair["r_pair"])
-        len_pair = min(float(pair["len_pair"]), final_c_depth - min_wall_pair - 0.35)
+        len_pair = min(float(pair["len_pair"]), final_c_depth - min_wall_pair - sock_extra_pair)
 
         m_res = None
         f_res = None
@@ -3494,11 +3663,13 @@ def separate_voxels_by_color_glue_free(
             else:
                 j_rad = min(2.8, max(1.2, 0.65 * S))
 
-            probe_r_ej = j_rad + (j_tol + 0.18 if role == "female" else 0.0)
+            eff_j_tol = _effective_collar_clearance(j_rad, j_tol)
+            probe_r_ej = j_rad + (eff_j_tol + 0.18 if role == "female" else 0.0)
             back_d = _min_backing_depth_safe(reg["voxels"], verts, tris, c_mm, neg, probe_r_ej)
 
             min_wall = max(0.9, 0.30 * S)
-            max_len = max(1.2, min(6.0, back_d - min_wall - (0.35 if role == "female" else 0.0)))
+            ej_sock_extra = max(0.40, eff_j_tol + 0.15) if role == "female" else 0.0
+            max_len = max(1.2, min(max(6.0, 1.2 * S), back_d - min_wall - ej_sock_extra))
             req_len = ej.get("peg_length_mm")
             j_len = min(float(req_len), max_len) if req_len is not None else min(4.5, max_len)
             if j_len < 0.9:

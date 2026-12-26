@@ -227,10 +227,11 @@
             </div>
             <div class="control-row">
               <div class="label-split">
-                <label for="mc-voxel-scale">Voxel Scale (mm/px)</label>
-                <span id="mc-voxel-scale-readout" class="mono accent-text">2.50 mm (80 mm tall)</span>
+                <label for="mc-voxel-scale">Figure Height (mm)</label>
+                <span id="mc-voxel-scale-readout" class="mono accent-text">80 mm (2.50 mm/px)</span>
               </div>
-              <input type="range" id="mc-voxel-scale" min="1.5" max="5.0" step="0.25" value="2.5" />
+              <input type="range" id="mc-voxel-scale" min="50" max="350" step="5" value="80" />
+              <div class="range-hints"><span>50 mm</span><span>150 mm</span><span>250 mm</span><span>350 mm</span></div>
             </div>
             <div class="control-row">
               <label for="mc-connector-type">Connector Type</label>
@@ -567,7 +568,7 @@
                 <span id="metric-volume" class="metric-value mono">—</span>
               </div>
               <div class="metric-box">
-                <span class="metric-label" id="metric-weight-est-label">Est. PLA (35%)</span>
+                <span class="metric-label" id="metric-weight-est-label" title="2 outer walls + 15% infill">Est. PLA (2W / 15%)</span>
                 <span id="metric-weight-est" class="metric-value mono">—</span>
               </div>
               <div class="metric-box">

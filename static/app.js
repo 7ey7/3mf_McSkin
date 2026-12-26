@@ -686,11 +686,11 @@ async function generateStudioScene(fit = false) {
   }
 }
 
-function scheduleRegenerate(delayMs = 200) {
+function scheduleRegenerate(delayMs = 200, fit = false) {
   if (state.debounceTimer) clearTimeout(state.debounceTimer);
   state.debounceTimer = setTimeout(() => {
-    if (state.mode === "minecraft") generateMinecraft(false);
-    else generateStudioScene(false);
+    if (state.mode === "minecraft") generateMinecraft(fit);
+    else generateStudioScene(fit);
   }, delayMs);
 }
 
@@ -1354,7 +1354,7 @@ function renderInspector() {
     volEl.textContent = "—";
     wtEstEl.textContent = "—";
     wtSolidEl.textContent = "—";
-    if (wtEstLbl) wtEstLbl.textContent = `Est. ${state.dfmMaterial} (35%)`;
+    if (wtEstLbl) wtEstLbl.textContent = `Est. ${state.dfmMaterial} (2W / 15%)`;
     if (wtSolidLbl) wtSolidLbl.textContent = `Solid ${state.dfmMaterial}`;
     if (dfmPill) { dfmPill.className = "dfm-pill dfm-pending"; dfmPill.textContent = "—"; }
     if (dfmSupportEl) dfmSupportEl.textContent = "—";
@@ -1380,7 +1380,12 @@ function renderInspector() {
   bboxEl.textContent = `${bw.toFixed(1)} × ${bd.toFixed(1)} × ${bh.toFixed(1)} mm`;
   partsEl.textContent = `${pr.part_count} (${pr.color_count} colors)`;
   volEl.textContent = `${(pr.total_volume_cm3 || 0).toFixed(1)} cm³`;
-  if (wtEstLbl) wtEstLbl.textContent = `Est. ${mat} (35%)`;
+  const walls = pr.outer_walls ?? 2;
+  const infill = pr.infill_pct ?? 15;
+  if (wtEstLbl) {
+    wtEstLbl.textContent = `Est. ${mat} (${walls}W / ${infill}%)`;
+    wtEstLbl.title = `${walls} outer walls + ${infill}% infill (${(pr.nozzle_mm || state.dfmNozzleMm).toFixed(2)} mm nozzle)`;
+  }
   if (wtSolidLbl) wtSolidLbl.textContent = `Solid ${mat}`;
   wtEstEl.textContent = `${(pr.estimated_weight_g || 0).toFixed(1)} g`;
   wtSolidEl.textContent = `${(pr.solid_weight_g || 0).toFixed(1)} g`;
@@ -1842,11 +1847,11 @@ function bindEvents() {
     });
   }
   $("#mc-voxel-scale").addEventListener("input", (e) => {
-    const val = Number(e.target.value);
-    state.mc.voxelSizeMm = val;
-    $("#mc-voxel-scale-readout").textContent = `${val.toFixed(2)} mm (${Math.round(val * 32)} mm tall)`;
+    const heightMm = Math.max(50, Math.min(350, Number(e.target.value) || 80));
+    state.mc.voxelSizeMm = heightMm / 32.0;
+    $("#mc-voxel-scale-readout").textContent = `${Math.round(heightMm)} mm (${state.mc.voxelSizeMm.toFixed(2)} mm/px)`;
     updateOuterScaleReadout();
-    scheduleRegenerate(260);
+    scheduleRegenerate(260, true);
   });
   $("#mc-connector-type").addEventListener("change", (e) => {
     state.mc.connectorType = e.target.value;

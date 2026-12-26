@@ -1504,10 +1504,15 @@ def _build_articulated_extra_joints(
     s = float(voxel_size_mm)
     ctype = "snap_peg" if connector_type == "auto" else connector_type
     patch = [4.0 * s, 4.0 * s]
-    r_joint = round(min(2.4, max(0.95, (0.48 if ctype == "dovetail" else 0.56) * s)), 3)
+    eff_tol_est = 0.30
+    if ctype == "dovetail":
+        max_r_pad = max(0.55, (s - 0.32 - eff_tol_est - 0.25) / 1.22)
+    else:
+        max_r_pad = max(0.55, s - 0.32 - eff_tol_est - 0.28)
+    r_joint = round(min(4.8, max_r_pad, max(0.65, (0.48 if ctype == "dovetail" else 0.56) * s)), 3)
     min_w = max(0.9, 0.30 * s)
-    len_std = round(max(1.2, min(4.0, 3.0 * s - min_w - 0.50)), 3)
-    len_sh = round(max(1.2, min(3.1, 2.0 * s - min_w - 0.50)), 3) if slim_arms else len_std
+    len_std = round(max(1.2, min(10.0, 1.6 * s, 3.0 * s - min_w - 0.50)), 3)
+    len_sh = round(max(1.2, min(8.0, 1.24 * s, 2.0 * s - min_w - 0.50)), 3) if slim_arms else len_std
 
     def _joint(name: str, role: str, axis: list[float], center_mm: list[float]) -> dict[str, Any]:
         return {
@@ -1695,7 +1700,7 @@ def build_minecraft_3mf_project(
     from backend import voxel_cad
 
     opts = options or {}
-    voxel_size_mm = max(1.0, min(8.0, float(opts.get("voxel_size_mm", 2.5))))
+    voxel_size_mm = max(1.0, min(12.0, float(opts.get("voxel_size_mm", 2.5))))
     max_colors_raw = opts.get("max_colors", 12)
     max_colors = None if (max_colors_raw is None or int(max_colors_raw) <= 0) else int(max_colors_raw)
     if "color_tolerance" in opts and opts["color_tolerance"] is not None:

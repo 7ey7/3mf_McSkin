@@ -619,6 +619,85 @@ class TestVoxelCAD(unittest.TestCase):
         self.assertEqual(males[0]["type"], "tenon_mortise")
         self._assert_print_bed_valid(res["print_bed_parts"], "blind_bed")
 
+    def test_l_shaped_leg_picks_vertical_slide_free_axis(self) -> None:
+        # Mirrors 7ey7 leg geometry: white shoe base (z=0..4) + vertical white stripe (x=0, y=1..2, z=5..11)
+        # + white collar at z=5 on x=3 so horizontal slide is blocked in BOTH ±X and ±Y;
+        # ONLY vertical slide-out (0, 0, +1) is collision-free!
+        S = 2.5
+        grid: dict[tuple[int, int, int], str] = {}
+        for x in range(4):
+            for y in range(4):
+                for z in range(6):
+                    grid[(x, y, z)] = "#F2F2F2"
+                for z in range(6, 12):
+                    grid[(x, y, z)] = "#1A1A1A"
+        for z in range(6, 12):
+            grid[(0, 1, z)] = "#F2F2F2"
+            grid[(3, 2, z)] = "#F2F2F2"
+
+        res = voxel_cad.separate_voxels_by_color_glue_free(
+            grid, voxel_size_mm=S, clearance_mm=0.20, connector_type="auto", group_name="LShoeLeg"
+        )
+        self.assertEqual(len(res["assembled_parts"]), 2)
+        pants = next(p for p in res["assembled_parts"] if p["color"] == "#1A1A1A")
+        mconns = [c for c in pants["connectors"] if c["role"] == "male"]
+        self.assertEqual(len(mconns), 1)
+        # Male axis points inward into shoe: (0, 0, -1), pull axis is (0, 0, +1)!
+        self.assertEqual([round(x) for x in mconns[0]["axis"]], [0, 0, -1])
+        self._assert_part_manifold(pants, "l_leg_pants")
+        self._assert_print_bed_valid(res["print_bed_parts"], "l_leg_bed")
+
+    def test_closed_ring_auto_splits_into_slide_free_halves(self) -> None:
+        # Solid 4x4x6 core with wider flanges at z=0 and z=5 trapping a closed 4-sided O-ring at z=2
+        # (core stays 1 connected piece; ring is genuinely blocked on ALL 6 cardinal axes until split!)
+        S = 2.5
+        grid: dict[tuple[int, int, int], str] = {}
+        for x in range(4):
+            for y in range(4):
+                for z in range(6):
+                    grid[(x, y, z)] = "#3A3F47"
+        for x in range(-1, 5):
+            for y in range(-1, 5):
+                if x in (-1, 4) or y in (-1, 4):
+                    grid[(x, y, 0)] = "#3A3F47"
+                    grid[(x, y, 5)] = "#3A3F47"
+                    grid[(x, y, 2)] = "#E5B526"
+
+        res = voxel_cad.separate_voxels_by_color_glue_free(
+            grid, voxel_size_mm=S, clearance_mm=0.20, connector_type="auto", group_name="ClosedRing"
+        )
+        # Ring must auto-split into >= 2 parts, all connected & 100% manifold
+        ring_parts = [p for p in res["assembled_parts"] if p["color"] == "#E5B526"]
+        self.assertGreaterEqual(len(ring_parts), 2, f"Closed ring was not split: {len(ring_parts)}")
+        for p in res["assembled_parts"]:
+            self.assertGreaterEqual(len(p["connectors"]), 1, f"Loose part {p['part_id']}")
+            self._assert_part_manifold(p, f"ring:{p['part_id']}")
+        self._assert_print_bed_valid(res["print_bed_parts"], "ring_bed")
+
+    def test_small_part_tolerance_boosts(self) -> None:
+        # Small r=1.4 mm snap peg gets boosted radial clearance (~0.264 mm at tol=0.20)
+        eff_small = voxel_cad._effective_collar_clearance(1.4, 0.20)
+        self.assertGreater(eff_small, 0.25)
+        self.assertAlmostEqual(eff_small, 0.264, places=3)
+        # Large r=2.8 mm snap peg stays at requested tol=0.20
+        self.assertAlmostEqual(voxel_cad._effective_collar_clearance(2.8, 0.20), 0.20, places=3)
+
+        # 1x1 blind mortise on 2.5 mm voxel gets >= 0.25 mm clearance and sturdy >= 0.90 mm tenon
+        S = 2.5
+        grid = {(x, y, 0): "#3A3F47" for x in range(4) for y in range(4)}
+        grid[(2, 2, 1)] = "#D63031"
+        res = voxel_cad.separate_voxels_by_color_glue_free(
+            grid, voxel_size_mm=S, clearance_mm=0.20, connector_type="auto", group_name="SmallTol"
+        )
+        child = next(p for p in res["assembled_parts"] if p["color"] == "#D63031")
+        mc = child["connectors"][0]
+        self.assertGreaterEqual(mc["clearance_mm"], 0.25)
+        # Measure tenon plug lateral width protruding below z=2.5 (inside pocket)
+        tenon_verts = [v for v in child["vertices"] if v[2] < 2.49]
+        tw_x = max(v[0] for v in tenon_verts) - min(v[0] for v in tenon_verts)
+        tw_y = max(v[1] for v in tenon_verts) - min(v[1] for v in tenon_verts)
+        self.assertGreaterEqual(min(tw_x, tw_y), 0.90, f"Fragile blind tenon: {tw_x:.3f} x {tw_y:.3f}")
+
 
 if __name__ == "__main__":
     unittest.main()
